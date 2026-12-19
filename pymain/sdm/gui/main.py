@@ -1124,6 +1124,22 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as err:
         log.debug(CAT_GUI, f"系统托盘安装跳过: {err}")
 
+    # 自动更新装好之后由更新线程调 `bridge.on_quit` 退出进程。
+    # **macOS 上销毁窗口必须回到主线程**（更新在后台线程里跑），
+    # 所以套一层 macos_status 的调度器。
+    def _quit_from_update_thread() -> None:
+        if paths.is_macos():
+            try:
+                from . import macos_status
+
+                macos_status.run_on_main_thread(_request_quit)
+                return
+            except Exception as err:
+                log.debug(CAT_GUI, f"主线程调度失败，直接退出: {err}")
+        _request_quit()
+
+    bridge.on_quit = _quit_from_update_thread
+
     window.events.loaded += on_loaded
     window.events.closing += on_closing
 

@@ -64,6 +64,10 @@ const State = {
   // 扩展安装结果：browser id -> {path, updated}。
   // 装完把扩展装到哪了要让人看见，不然用户只能自己去翻目录。
   browserInstalls: {},
+  // 自动更新：检查结果与下载/安装进度。
+  // **放在 State 里，不放在 DOM 里**——设置页会因为别的设置变化重画，
+  // 挂在节点上的进度文字会被抹掉。
+  update: { checking: false, info: null, error: "", state: null, timer: null },
 };
 
 const api = () => window.pywebview?.api;
@@ -2154,6 +2158,7 @@ function renderSettings() {
       el("div", { class: "field-hint", text: t("settingsAboutVersion") + " " + (State.appInfo?.version || "") }),
       el("div", { class: "field-hint", text: t("settingsAboutLicense") }),
       el("div", { class: "field-hint", text: t("settingsAboutCopyright") }),
+      renderUpdateCard(),
     ]),
   ]));
 
@@ -2452,6 +2457,101 @@ function renderBrowserCaptureSection() {
     el("div", { class: "setting-section-title", text: t("settingsBrowserCapture") }),
     card,
   ]);
+}
+
+// ============ 自动更新 ============
+
+// 设置页「关于」卡片里的更新区：检查、下载安装、进度。
+//
+// 更新通道（仅正式版 / 包含预发布）和「允许忽略 SSL 证书错误」都在
+// 设置页上有开关；这里读的就是那两个设置，后端 `check_for_update` /
+// `start_update` 会带上它们。
+function renderUpdateCard() {
+  const u = State.update;
+  const st = u.state;
+  const busy = u.checking || !!(st && ["checking", "downloading", "installing", "restarting"].includes(st.stage));
+  const info = u.info;
+
+  let status = "";
+  if (u.checking) status = t("settingsCheckingUpdate");
+  else if (st) {
+    if (st.stage === "checking") status = t("settingsCheckingUpdate");
+    else if (st.stage === "downloading") status = tf("settingsUpdateDownloading", Math.round(Number(st.progress) || 0));
+    else if (st.stage === "installing") status = t("settingsUpdateInstalling");
+    else if (st.stage === "restarting") status = t("settingsUpdateRestarting");
+    else if (st.stage === "up_to_date") status = t("settingsUpToDate");
+    else if (st.stage === "error") status = t("settingsUpdateFailed") + (st.error ? ": " + st.error : "");
+  } else if (u.error) {
+    status = t("settingsUpdateFailed") + (u.error ? ": " + u.error : "");
+  } else if (info) {
+    status = info.available
+      ? tf("settingsUpdateAvailable", info.latest) + (info.prerelease ? " · " + t("settingsUpdatePrerelease") : "")
+      : t("settingsUpToDate");
+  }
+
+  const checkBtn = el("button", {
+    class: "btn",
+    type: "button",
+    disabled: busy ? "disabled" : null,
+    onclick: async () => {
+      u.checking = true;
+      u.info = null;
+      u.error = "";
+      u.state = null;
+      if (u.timer) { clearInterval(u.timer); u.timer = null; }
+      render();
+      const res = await api()?.check_for_update();
+      u.checking = false;
+      if (res && res.ok) u.info = res;
+      else u.error = res?.error || "";
+      render();
+    },
+  }, [icon("refresh"), el("span", { text: t("settingsCheckUpdate") })]);
+
+  const installBtn = info && info.available
+    ? el("button", {
+        class: "btn btn-primary",
+        type: "button",
+        disabled: busy ? "disabled" : null,
+        onclick: async () => {
+          const res = await api()?.start_update();
+          if (!res || !res.ok) {
+            u.state = { stage: "error", error: res?.error || "" };
+            render();
+            return;
+          }
+          u.state = { stage: "checking", progress: 0 };
+          if (u.timer) clearInterval(u.timer);
+          u.timer = setInterval(pollUpdateState, 500);
+          pollUpdateState();
+          render();
+        },
+      }, [icon("download"), el("span", { text: t("settingsInstallUpdate") })])
+    : null;
+
+  const nodes = [
+    el("div", { class: "field-row", style: "justify-content:center;margin-top:12px" }, [checkBtn, installBtn]),
+    status ? el("div", { class: "field-hint", text: status }) : null,
+  ];
+  if (info && info.available && info.notes) {
+    nodes.push(el("div", {
+      class: "field-hint",
+      style: "white-space:pre-wrap;text-align:left;max-height:160px;overflow:auto;margin-top:8px",
+      text: info.notes,
+    }));
+  }
+  return el("div", { style: "margin-top:8px" }, nodes);
+}
+
+async function pollUpdateState() {
+  const u = State.update;
+  const st = await api()?.get_update_state();
+  if (!st) return;
+  u.state = st;
+  if (State.view === "settings") render();
+  if (["error", "restarting", "up_to_date", "idle"].includes(st.stage)) {
+    if (u.timer) { clearInterval(u.timer); u.timer = null; }
+  }
 }
 
 function renderLogsSection() {
@@ -3427,6 +3527,17 @@ async function boot() {
   }
   const state = await api()?.bootstrap();
   if (state) onBootstrap(state);
+  // 启动后自动查一次更新（不阻塞界面）。查到了在设置页「关于」里
+  // 能看到，也弹一条提示。走的是设置里的更新通道和 SSL 开关。
+  checkForUpdateOnBoot();
+}
+
+async function checkForUpdateOnBoot() {
+  const res = await api()?.check_for_update();
+  if (!res || !res.ok || !res.available) return;
+  State.update.info = res;
+  toast(tf("settingsUpdateAvailable", res.latest));
+  if (State.view === "settings") render();
 }
 
 document.addEventListener("DOMContentLoaded", () => {

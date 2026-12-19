@@ -2594,5 +2594,36 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 旧的 `tests/test_relink.py` 等不再依赖分片文件；`work_dir.adopt_legacy_partial`
   与 `merging_path` 仍留在代码里仅用于识别/清理遗留。
 
+## 2026-12-19 · 自动更新
+
+- 新增 `sdm/updater.py`：
+  - `check_for_update(current, channel, ignore_ssl)` 拉
+    `api.github.com/repos/Mofan2020/SuperDownloadManager/releases`，
+    跳过 draft；`channel="stable"` 跳过 pre-release，`channel="pre"`
+    连预发布一起看；按平台挑 `SuperDownloadManager-macOS.zip` /
+    `-Windows.zip`，缺平台包的发布不选。
+  - `download_update()` 流式下载并核对同名 `.sha256` 资产；
+    **缺校验文件直接拒绝**，核对不上的包删掉并报 `UpdateError`。
+  - `apply_update()`：macOS 用 `ditto -x -k` 解压（保留签名记录），
+    把旧 `.app` 改名成 `.old` 再换新包，失败回滚；启动新实例放在
+    `sh -c "sleep 2; open -n …"` 里延迟执行——旧进程还握着单实例锁，
+    立刻拉起的新实例会被自己当成第二个实例退出。Windows 写一个
+    `.bat`（每 2 秒试一次 `copy`，等旧 exe 的文件锁放开，成功后
+    `start` 新 exe 并自删），以 `DETACHED_PROCESS | CREATE_NO_WINDOW`
+    拉起。
+- 两个开关都读设置页现有项：`update_channel`（`stable` / `pre`）与
+  `network_ignore_ssl`（`httpx.Client(verify=not ignore_ssl)`）。
+- bridge：`check_for_update()`（同步）、`start_update()`（后台线程 +
+  `get_update_state()` 轮询 `stage/progress/error`）、`on_quit` 回调
+  由 `main.py` 注入（macOS 走 `macos_status.run_on_main_thread`，
+  销毁窗口必须回主线程）。
+- 界面：「关于」卡片里加了检查更新 / 下载并安装按钮、进度与更新说明
+  （状态存在 `State.update`，设置页重画不会把进度抹掉）；启动后自动
+  查一次，有新版就弹 toast 并在卡片里显示。
+- 测试：`tests/test_updater.py`（MockTransport 拦网络；版本比较、
+  通道过滤、sha256 校验、macOS 换包、Windows 脚本、bridge 接线）。
+- 已知未做：更新包只做 sha256 校验（不验签名）；Windows 的 `.bat`
+  替换流程没有在真机跑过。
+
 
 

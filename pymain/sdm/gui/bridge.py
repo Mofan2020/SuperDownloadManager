@@ -16,7 +16,9 @@ import concurrent.futures
 import dataclasses
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -115,6 +117,16 @@ class GuiBridge:
         self._push_started = False
         #: 推送循环里记的每个任务的状态指纹，用来判断「变了才推」。
         self._push_fingerprints: dict[str, str] = {}
+        #: 自动更新的进度（前端轮询 get_update_state）。
+        self._update_state: dict[str, Any] = {
+            "stage": "idle",
+            "progress": 0.0,
+            "version": None,
+            "error": None,
+        }
+        self._update_thread: threading.Thread | None = None
+        #: 退出回调（main.py 注入）。自动更新装好之后调它退出当前进程。
+        self.on_quit: Any = None
 
     # -- 生命周期 ----------------------------------------------------
 
@@ -483,6 +495,106 @@ class GuiBridge:
             "platform": "macOS" if paths.is_macos() else ("Windows" if paths.is_windows() else "Linux"),
             "download_dir": str(paths.download_dir()),
         }
+
+    # -- 自动更新 ----------------------------------------------------
+
+    def check_for_update(self) -> dict:
+        """检查 GitHub Release 有没有新版本。
+
+        更新通道（`stable` 只看正式版 / `pre` 包含预发布）和是否忽略
+        SSL 证书错误都取设置页的值。
+        """
+        from .. import updater
+        from ..version import __version__
+
+        settings = self.settings_store.settings
+        try:
+            info = updater.check_for_update(
+                channel=settings.update_channel,
+                ignore_ssl=bool(settings.network_ignore_ssl),
+            )
+        except Exception as err:
+            log.warning(CAT_GUI, f"检查更新失败: {err}")
+            return {"ok": False, "error": str(err), "current": __version__}
+        if info is None:
+            return {"ok": True, "available": False, "current": __version__}
+        return {
+            "ok": True,
+            "available": True,
+            "current": __version__,
+            "latest": info.version,
+            "tag": info.tag,
+            "prerelease": info.prerelease,
+            "notes": info.notes,
+            "url": info.html_url,
+        }
+
+    def start_update(self) -> dict:
+        """开始下载并安装更新（后台线程）。前端轮询 `get_update_state`。"""
+        with self._lock:
+            if self._update_thread is not None and self._update_thread.is_alive():
+                return {"ok": False, "error": "更新正在进行"}
+            self._update_state = {
+                "stage": "checking",
+                "progress": 0.0,
+                "version": None,
+                "error": None,
+            }
+            self._update_thread = threading.Thread(
+                target=self._run_update, name="sdm-update", daemon=True
+            )
+            self._update_thread.start()
+        return {"ok": True}
+
+    def get_update_state(self) -> dict:
+        with self._lock:
+            return dict(self._update_state)
+
+    def _set_update_state(self, **fields: Any) -> None:
+        with self._lock:
+            self._update_state = {**self._update_state, **fields}
+
+    def _run_update(self) -> None:
+        from .. import updater
+
+        settings = self.settings_store.settings
+        channel = settings.update_channel
+        ignore_ssl = bool(settings.network_ignore_ssl)
+        try:
+            info = updater.check_for_update(channel=channel, ignore_ssl=ignore_ssl)
+            if info is None:
+                self._set_update_state(stage="up_to_date")
+                return
+            self._set_update_state(
+                stage="downloading", version=info.version, progress=0.0
+            )
+
+            def _progress(done: int, total: int) -> None:
+                percent = (done / total * 100.0) if total else 0.0
+                self._set_update_state(progress=round(min(percent, 100.0), 1))
+
+            staging = Path(tempfile.mkdtemp(prefix="sdm-update-"))
+            zip_path = updater.download_update(
+                info, staging, ignore_ssl=ignore_ssl, progress=_progress
+            )
+            self._set_update_state(stage="installing", progress=100.0)
+            updater.apply_update(zip_path, relaunch=True)
+            self._set_update_state(stage="restarting")
+            self._quit_after_update()
+        except Exception as err:
+            log.warning(CAT_GUI, f"自动更新失败: {err}")
+            self._set_update_state(stage="error", error=str(err))
+
+    def _quit_after_update(self) -> None:
+        """新版本已经就位——退出当前进程（新实例由 updater 拉起）。"""
+        callback = getattr(self, "on_quit", None)
+        if callable(callback):
+            try:
+                callback()
+                return
+            except Exception as err:
+                log.debug(CAT_GUI, f"退出回调失败: {err}")
+        os._exit(0)
 
     # -- 任务列表 ----------------------------------------------------
 
