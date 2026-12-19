@@ -21,6 +21,20 @@ from sdm.engine.task_queue import ConnectionBudget
 from tests.conftest import run_async
 from tests.range_server import RangeServer
 
+
+async def _wait_until(predicate, timeout: float = 15.0) -> None:
+    """等某个条件成立再继续。
+
+    **不要用固定 sleep 等启动**：Windows runner 上探测 + 建 flow 比
+    macOS 慢，0.2 秒时任务可能还没登记份额或还没建 flow。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("等待条件超时")
+
 # ---------------------------------------------------------------------------
 # D1 暂停的任务不能白占份额
 # ---------------------------------------------------------------------------
@@ -48,6 +62,10 @@ def test_d1_paused_task_releases_its_share(tmp_path) -> None:
             await asyncio.sleep(0.2)
             a, b = ids
             # 两个都在下：每人 32 // 2 = 16 条。
+            await _wait_until(
+                lambda: engine._slot_queue.available_slots(a) == 16
+                and engine._slot_queue.available_slots(b) == 16
+            )
             assert engine._slot_queue.available_slots(a) == 16
             await engine.pause(a)
             # 暂停后立刻（不等待事件循环推进）：b 一个人拿满 32。
@@ -80,6 +98,7 @@ def test_d2_shrinking_thread_cap_rebalances_running_tasks(tmp_path) -> None:
                 [StartSpec(url=srv.url, destination_directory=tmp_path, filename_override="a.bin")]
             )
             await asyncio.sleep(0.2)
+            await _wait_until(lambda: engine.live[ids[0]].flow is not None)
             live = engine.live[ids[0]]
             assert live.flow is not None
             engine.set_max_threads(8)
