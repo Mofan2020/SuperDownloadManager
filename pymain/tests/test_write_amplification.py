@@ -61,7 +61,14 @@ def _dir_usage(directory: Path) -> tuple[int, int]:
         except OSError:
             continue
         logical += stat.st_size
-        blocks += stat.st_blocks * 512
+        blocks_on_disk = getattr(stat, "st_blocks", None)
+        if blocks_on_disk is None:
+            # Windows 的 os.stat_result 没有 st_blocks——退回逻辑
+            # 大小。数据文件是预分配的（全长），旧模型那两份文件
+            # 照样能看出 2×。
+            blocks += stat.st_size
+        else:
+            blocks += blocks_on_disk * 512
     return logical, blocks
 
 
