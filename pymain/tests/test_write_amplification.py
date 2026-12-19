@@ -154,13 +154,14 @@ def test_final_file_has_no_temporary_leftovers(tmp_path: Path) -> None:
     assert not leftovers, f"下载目录有残留：{leftovers}"
 
 
-def test_session_file_is_not_rewritten_when_nothing_changed(tmp_path: Path) -> None:
+def test_session_file_is_not_rewritten_when_nothing_changed(tmp_path: Path, monkeypatch) -> None:
     """会话文件在「内容和布局都没变」时不重写。
 
     **每 2 秒无条件重写一次几百个分片的 JSON，是实打实的 SSD
     写入量。** 布局和进度都没动的时候重写它纯属浪费。
 
-    判据：mtime 不变。
+    判据：`SessionState.write` 的调用次数（不看 mtime——Windows 上
+    mtime 粒度粗，同一次 tick 里写没写分不出来）。
 
     **节流在流程层**（`DownloadFlow._write_session` 拿序列化结果跟
     上次写的比较），不在 `SessionState.write` 里——后者是「怎么写
@@ -176,22 +177,30 @@ def test_session_file_is_not_rewritten_when_nothing_changed(tmp_path: Path) -> N
     flow._planner = _FakePlanner()
     flow._probe = _FakeProbe()
 
-    session_path = SessionState.path_for(tmp_path / "x.bin")
-    session_path.parent.mkdir(parents=True, exist_ok=True)
+    calls: list[Path] = []
+    real_write = SessionState.write
+
+    def counting_write(self, destination):
+        calls.append(destination)
+        return real_write(self, destination)
+
+    monkeypatch.setattr(SessionState, "write", counting_write)
 
     flow._write_session()
-    assert session_path.exists(), "第一次必须写"
-    first = session_path.stat().st_mtime_ns
+    assert len(calls) == 1, "第一次必须写"
 
     # 内容和布局都没变 → 不该重写。
     flow._write_session()
-    assert session_path.stat().st_mtime_ns == first, (
-        "会话文件内容没变却被重写了——这是纯浪费的 SSD 写入量"
-    )
+    assert len(calls) == 1, "会话文件内容没变却被重写了——这是纯浪费的 SSD 写入量"
+
+    # 进度变了但在最小间隔内 → 也不写（攒到下一个间隔）。
+    flow._planner._chunks[0].bytes_done = 10
+    flow._write_session()
+    assert len(calls) == 1, "最小间隔内不该写"
 
     # 强制写必须落盘（布局变了、任务结束时都要走这条路）。
     flow._write_session(force=True)
-    assert session_path.stat().st_mtime_ns != first, "强制写必须真的落盘"
+    assert len(calls) == 2, "强制写必须真的落盘"
 
 
 class _FakeChunk:
@@ -203,8 +212,11 @@ class _FakeChunk:
 
 
 class _FakePlanner:
+    def __init__(self) -> None:
+        self._chunks = [_FakeChunk(0, 0, 100), _FakeChunk(1, 100, 200)]
+
     def chunks(self) -> list[_FakeChunk]:
-        return [_FakeChunk(0, 0, 100), _FakeChunk(1, 100, 200)]
+        return self._chunks
 
 
 class _FakeProbe:
