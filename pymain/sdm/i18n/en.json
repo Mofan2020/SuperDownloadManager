@@ -294,6 +294,8 @@
   "settingsThemeHint": "Follow system / light / dark. The toolbar has a shortcut too.",
   "settingsMaxConcurrent": "Concurrent downloads",
   "settingsMaxConcurrentHint": "Extra downloads wait in the queue until a slot frees up.",
+  "settingsSsdProtection": "SSD protection",
+  "settingsSsdProtectionHint": "Reduce repeated disk writes during downloads (session file throttling). On by default.",
   "settingsInitialConnections": "Initial connections / chunk limit",
   "settingsChunkLimitsHint": "Connections at the start of a download, and the most chunks one task may use.",
   "settingsSectionNetwork": "Network",

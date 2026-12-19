@@ -56,6 +56,10 @@ class Settings:
     initial_connections: int = 2
     #: 分片数上限（契约 §2.5）。
     max_chunk_count: int = 32
+    #: 固态硬盘保护：会话文件按最小间隔节流写盘（默认开）。
+    #: 关掉之后每个 2 秒的 tick 都会重写会话文件——只在排查
+    #: 「会话文件写得太慢」时用。
+    ssd_protection: bool = True
 
     # 网络
     network_ignore_ssl: bool = False
@@ -117,6 +121,7 @@ _KEY_MAP = {
     "sdm.max_concurrent_tasks": "max_concurrent_tasks",
     "sdm.initial_connections": "initial_connections",
     "sdm.max_chunk_count": "max_chunk_count",
+    "sdm.ssd_protection": "ssd_protection",
     "sdm.proxy_url": "proxy_url",
     "sdm.proxy_scheme": "proxy_scheme",
     "sdm.browser_pair_token": "browser_pair_token",

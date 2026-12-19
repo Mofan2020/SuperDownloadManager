@@ -214,6 +214,8 @@ def test_d6_invalid_session_falls_back_to_fresh_download(tmp_path) -> None:
     planner, pre_existing, session = run_async(flow._prepare_planner, probe, 100, True)
     assert session is None, "布局不合法时不该沿用会话"
     assert pre_existing == 0, "不能把坏布局里的字节数当已下载量"
+    # 回退出来的新规划器要能正常工作（分片铺满整个文件）。
+    assert sum(c.size for c in planner.chunks()) == 100
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +366,61 @@ def test_d4_streak_resets_after_stable_progress(tmp_path) -> None:
     flow._last_error_at = time.monotonic() - 31.0
     flow._note_progress()
     assert flow._error_streak == 0
+
+
+# ---------------------------------------------------------------------------
+# 实验兼容开关（复现 v2.3.2 数字）
+# ---------------------------------------------------------------------------
+
+
+def test_compat_fixed5_restores_the_old_cooldown(tmp_path) -> None:
+    """`backoff_policy="fixed5"` = v2.3.2 行为：每次减半、固定 5 秒。"""
+    flow = DownloadFlow(
+        url="http://example.com/a.bin",
+        destination=tmp_path / "a.bin",
+        backoff_policy="fixed5",
+    )
+    flow._governor.set_limit(16)
+    err = DownloadError(DownloadFailure.STATUS, "HTTP 429", status=429)
+    flow._on_transient_error(err)
+    assert flow._governor.limit == 8
+    # 同一窗口内再错一次也照样减半（旧行为没有窗口聚合）。
+    flow._on_transient_error(err)
+    assert flow._governor.limit == 4
+    cooldown = flow._error_backoff_until - time.monotonic()
+    assert 4.5 <= cooldown <= 5.5, f"旧模式冷却不是 5 秒：{cooldown:.2f}s"
+
+
+def test_compat_fair_waiters_false_wakes_all_waiters() -> None:
+    """`fair_waiters=False` 退回「释放时唤醒全部等待者」。"""
+
+    async def _inner() -> None:
+        pool = SlotPool(cap=1, fifo=False)
+        await pool.acquire()
+        woken: list[int] = []
+
+        async def waiter(index: int) -> None:
+            await pool.acquire()
+            woken.append(index)
+
+        tasks = [asyncio.create_task(waiter(i)) for i in range(3)]
+        await asyncio.sleep(0)
+        pool.release()
+        await asyncio.sleep(0)
+        # 旧模式一次唤醒所有等待者；只有一个能拿到名额，其余重新睡回去。
+        assert len(woken) == 1
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    run_async(_inner)
+
+
+def test_compat_switches_are_passed_from_the_engine(tmp_path) -> None:
+    """引擎构造参数要真的传到 ConnectionBudget 和 DownloadFlow。"""
+    engine = DownloadEngine(fair_waiters=False, backoff_policy="fixed5")
+    assert engine._budget._pool._fifo is False
+    assert engine.backoff_policy == "fixed5"
 
 
 if __name__ == "__main__":  # pragma: no cover

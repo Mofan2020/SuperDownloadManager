@@ -168,11 +168,24 @@ class DownloadFlow:
         probe: ContentProbe | None = None,
         probe_error: ProbeError | None = None,
         budget: ConnectionBudget | None = None,
+        fair_waiters: bool = True,
+        backoff_policy: str = "adaptive",
+        ssd_protection: bool = True,
     ) -> None:
         self.url = url
         self.destination = Path(destination)
         self.strategy = strategy or RangeStrategy()
         self.parallelism_cap = max(1, parallelism_cap)
+        #: 名额等待是否 FIFO。`False` = 旧行为（v2.3.2 的「唤醒全部
+        #: 等待者重新抢」），只给复现旧实验数字用。
+        self.fair_waiters = fair_waiters
+        #: 瞬时错误退避策略。`"adaptive"` = 新的自适应冷却；
+        #: `"fixed5"` = 旧行为（每次错误减半 + 固定 5 秒冷却），
+        #: 给复现 v2.3.2 的实验三数字用。
+        self.backoff_policy = backoff_policy
+        #: 固态硬盘保护：会话文件按最小间隔节流写盘。关掉之后每个
+        #: tick 都会写（排查用）。
+        self.ssd_protection = ssd_protection
         self.limiter = limiter or SpeedLimiter(0)
         self.downloader = downloader or HTTPDownloader()
         self.progress_channel = progress_channel or ProgressChannel()
@@ -204,7 +217,11 @@ class DownloadFlow:
         self._chunk_tasks: set[asyncio.Task] = set()
         self._assembler: FileAssembler | None = None
         self._planner: DynamicPlanner | None = None
-        self._governor = ConnectionGovernor(self.initial_connections, self.parallelism_cap)
+        self._governor = ConnectionGovernor(
+            self.initial_connections,
+            self.parallelism_cap,
+            fair_waiters=self.fair_waiters,
+        )
         #: 空闲 worker 等新分片的轮询间隔（秒）。
         #:
         #: 拆不动但还没下完时，worker 得等着别人切出新分片。20 毫秒
@@ -282,6 +299,14 @@ class DownloadFlow:
         #:
         #: 初值是 None——跟任何内容都不一样，所以第一次一定写。
         self._last_session_payload: str | None = None
+        #: 上次写进会话文件的分片布局（(id, start, end) 的元组）。
+        #: 布局一变必须立刻写——续传靠的就是 id 与区间的对应关系。
+        self._last_session_layout: tuple | None = None
+        #: 上次写会话文件的时刻（monotonic 秒）。
+        self._last_session_write = 0.0
+        #: 会话文件的最小写入间隔（秒）。进度一直在变，不设这个的话
+        #: 2 秒一次的循环每次都会重写几百个分片的 JSON。
+        self._session_min_interval = 5.0
 
         #: 全局连接预算分给这个任务的份额（由引擎在启动时计算并设置）。
         #: Governor 的 limit 不能超过这个值。
@@ -394,6 +419,21 @@ class DownloadFlow:
         """
         now = time.monotonic()
         self._last_error_at = now
+        if self.backoff_policy == "fixed5":
+            # **旧行为（v2.3.2），只为复现实验数字保留。**
+            # 每次错误都减半、冷却固定 5 秒，没有抖动、没有窗口聚合。
+            # 默认不用它：固定 5 秒会跟周期性限流对齐，实测完成时间
+            # 涨到 4.7 倍。
+            current = self._governor.limit
+            if current > 1:
+                self._governor.set_limit(max(1, current // 2))
+            self._error_backoff_until = now + 5.0
+            log.info(
+                CAT_ENGINE,
+                f"下载 {self.destination.name} 遇瞬时错误 ({err.kind.value})，"
+                f"连接数回退至 {self._governor.limit}，冷却 5s",
+            )
+            return
         # **一个时间窗口内只减半一次。**
         #
         # 这是关键：`on_transient_error` 是**每个分片的每次重试**都
@@ -729,7 +769,10 @@ class DownloadFlow:
             raise FlowError(FlowFailure.DISK_ERROR.value, str(err)) from err
         finally:
             session_task.cancel()
-            self._write_session()
+            # **收尾这一次必须无条件写。** 平时有最小间隔节流，但
+            # 暂停 / 取消 / 失败之后要立刻续传——盘上的会话必须是
+            # 最新进度，晚一拍就会把已下的字节重下一遍。
+            self._write_session(force=True)
             # 关掉所有分片文件句柄。Windows 上不关就删不掉，
             # macOS/Linux 上也会泄露 fd（进程退出前都不释放）。
             self.close_partial_handles()
@@ -1374,12 +1417,22 @@ class DownloadFlow:
                 part_identity=list(identity) if identity else None,
             )
             payload = state.payload()
-            if not force and payload == self._last_session_payload:
-                # **内容没变就不写。** 布局和进度都没动的时候重写
-                # 会话文件是纯浪费——SSD 上每一次写入都算数。
-                return
+            layout = tuple((c.id, c.start, c.end) for c in chunks)
+            layout_changed = layout != self._last_session_layout
+            now = time.monotonic()
+            if not force and self.ssd_protection and not layout_changed:
+                if payload == self._last_session_payload:
+                    # **内容没变就不写。** 布局和进度都没动的时候
+                    # 重写会话文件是纯浪费——SSD 上每一次写入都算数。
+                    return
+                if now - self._last_session_write < self._session_min_interval:
+                    # 进度在变、但还没到最小间隔——攒一攒再写。
+                    # 布局变化不受这条限制（上面的 layout_changed）。
+                    return
             state.write(self.destination)
             self._last_session_payload = payload
+            self._last_session_layout = layout
+            self._last_session_write = now
         except Exception as err:
             # **别静默。** 这里以前会吞掉一个 AttributeError
             # （属性忘了初始化），表现是「会话文件一直不写」，

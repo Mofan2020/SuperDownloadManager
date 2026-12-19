@@ -294,6 +294,8 @@
   "settingsThemeHint": "跟随系统 / 浅色 / 深色。工具栏上也能切。",
   "settingsMaxConcurrent": "同时活跃的任务数",
   "settingsMaxConcurrentHint": "超出的任务排在队列里，等有空位再跑。",
+  "settingsSsdProtection": "固态硬盘保护",
+  "settingsSsdProtectionHint": "下载过程中减少对磁盘的重复写入（会话文件节流）。默认开启。",
   "settingsInitialConnections": "初始连接数 / 分片上限",
   "settingsChunkLimitsHint": "下载开始时的连接数，以及单个任务最多分成几片。",
   "settingsSectionNetwork": "网络",

@@ -358,9 +358,16 @@ class DownloadEngine:
         downloader: HTTPDownloader | None = None,
         history_store: HistoryStore | None = None,
         max_concurrent_tasks: int = 5,
+        fair_waiters: bool = True,
+        backoff_policy: str = "adaptive",
     ) -> None:
         self.strategy = strategy or RangeStrategy()
         self.parallelism_cap = parallelism_cap
+        #: 兼容开关（复现 v2.3.2 的实验数字用，默认新行为）。
+        self.fair_waiters = fair_waiters
+        self.backoff_policy = backoff_policy
+        #: 固态硬盘保护（会话文件节流）。默认开。
+        self.ssd_protection = True
         #: 全局连接预算 —— 所有任务共用这一个池子，避免多任务并发时连接数线性膨胀
         self._slot_queue = TaskQueue(parallelism_cap=parallelism_cap)
         #: **硬上限**：所有任务加起来同时在传的连接不超过这个数。
@@ -368,7 +375,9 @@ class DownloadEngine:
         #: 份额（`_slot_queue`）管的是「分得公平」，硬池管的是
         #: 「总量不超」——份额切换的那一瞬间，已经在传的连接砍不断，
         #: 只有硬池能兜住那一下溢出。
-        self._budget = ConnectionBudget(cap=parallelism_cap)
+        self._budget = ConnectionBudget(
+            cap=parallelism_cap, fair_waiters=fair_waiters
+        )
         #: 用户在设置页设的「分片上限」。真正生效的是
         #: `_sync_chunk_cap()` 算出来的那个（不小于连接数 × 4）。
         self._user_max_chunks = self.strategy.max_chunks
@@ -807,6 +816,17 @@ class DownloadEngine:
         self.max_concurrent_tasks = max(1, int(value))
         self._schedule()
 
+    def set_ssd_protection(self, enabled: bool) -> None:
+        """开/关会话文件节流（固态硬盘保护）。
+
+        关掉之后每个 2 秒的 tick 都会重写会话文件——只在排查
+        「会话文件写得太慢」时用。已经在跑的任务也立刻跟着变。
+        """
+        self.ssd_protection = bool(enabled)
+        for live in self.live.values():
+            if live.flow is not None:
+                live.flow.ssd_protection = self.ssd_protection
+
     async def _run_task(self, task_id: str, live: LiveTask) -> None:
         """任务的执行体。"""
         spec = live.spec
@@ -938,6 +958,10 @@ class DownloadEngine:
             probe_error=probe_error,
             # 全局硬池：所有任务从这里拿连接名额。
             budget=self._budget,
+            # 兼容开关（默认新行为；复现 v2.3.2 实验数字时传旧值）。
+            fair_waiters=self.fair_waiters,
+            backoff_policy=self.backoff_policy,
+            ssd_protection=self.ssd_protection,
         )
         # 让流程层知道它能用的连接上限（全局预算分给它的份额）
         live.flow.set_slot_limit(slot_limit)

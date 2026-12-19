@@ -2041,6 +2041,8 @@ function renderSettings() {
         ]),
         el("div", { class: "field-hint", text: t("settingsChunkLimitsHint") }),
       ]),
+      // 固态硬盘保护：会话文件按最小间隔节流写盘。
+      toggleRow(t("settingsSsdProtection"), t("settingsSsdProtectionHint"), "ssd_protection", null, s.ssd_protection !== false),
     ]),
   ]));
 

@@ -2553,7 +2553,30 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
   `test_relink`、`test_resume_continuity`、`test_risk_acceptance`、
   `test_windows_semantics`。
 
-### 6. 已知未做 / 兼容性
+### 6. 实验兼容开关（阶段 6）
+
+默认开新行为，两个开关用来复现 v2.3.2 的实验数字：
+
+- `fair_waiters=False`（`DownloadFlow` / `DownloadEngine` / `ConnectionBudget` /
+  `ConnectionGovernor` / `SlotPool(fifo=False)`）：退回「释放时唤醒全部
+  等待者重新抢」。
+- `backoff_policy="fixed5"`（`DownloadFlow` / `DownloadEngine`）：退回
+  「每次错误减半 + 固定 5 秒冷却、无抖动、无窗口聚合」。
+
+### 7. 会话文件节流（最小间隔）与 SSD 保护设置项
+
+- `_write_session` 加了**最小间隔 5 秒**：进度在变但没到间隔就先攒着；
+  **布局变化（分片集合变了）立刻写**，不受间隔限制。
+- `Settings.ssd_protection`（默认 `True`，键 `sdm.ssd_protection`）：
+  关掉后每个 2 秒 tick 都写会话文件（退回旧行为）。`bridge` 的
+  `bootstrap()` / `save_settings()` 都推到引擎；引擎
+  `set_ssd_protection()` 会同步改已经在跑的任务。
+- 设置页「默认」卡片加了开关；中英翻译键 `settingsSsdProtection` /
+  `settingsSsdProtectionHint`。
+- 新增 `tests/test_session_throttle.py`（4 条）与
+  `tests/test_ssd_protection_settings.py`（6 条）。
+
+### 8. 已知未做 / 兼容性
 
 - **升级后进行中的下载会从头重下**：旧分片文件不再采用（会漏在下载目录
   的隐藏文件也会被新的 `_prepare_planner` 当残留），只有带有共享数据文件

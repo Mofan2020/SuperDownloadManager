@@ -431,6 +431,10 @@ class GuiBridge:
         self._apply_engine_setting(
             "set_max_concurrent_tasks", int(settings.max_concurrent_tasks)
         )
+        # 固态硬盘保护（会话文件节流）。默认开。
+        self._apply_engine_setting(
+            "set_ssd_protection", bool(settings.ssd_protection)
+        )
         # 动态分段的两个旋钮（初始连接数 / 分片上限）。
         self._apply_engine_setting(
             "set_chunk_limits",
@@ -1178,6 +1182,9 @@ class GuiBridge:
             self._apply_engine_setting("set_max_threads", settings.threads_default)
             self._apply_engine_setting(
                 "set_max_concurrent_tasks", int(settings.max_concurrent_tasks)
+            )
+            self._apply_engine_setting(
+                "set_ssd_protection", bool(settings.ssd_protection)
             )
             # **动态分段的两个旋钮**（以前是死设置——界面能改，引擎
             # 压根不读，用户调完发现什么都没变）。

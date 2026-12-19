@@ -62,8 +62,8 @@ class ConnectionBudget:
     是「计数器 + 唤醒全部等待者」，大家醒来重新抢，没有顺序可言。
     """
 
-    def __init__(self, cap: int) -> None:
-        self._pool = SlotPool(cap)
+    def __init__(self, cap: int, *, fair_waiters: bool = True) -> None:
+        self._pool = SlotPool(cap, fifo=fair_waiters)
 
     @property
     def cap(self) -> int:

@@ -24,11 +24,17 @@ from collections import deque
 
 
 class SlotPool:
-    """有上限的名额池。上限可改（可升可降），已在用名额不追回。"""
+    """有上限的名额池。上限可改（可升可降），已在用名额不追回。
 
-    def __init__(self, cap: int) -> None:
+    `fifo=False` 时退回旧行为（v2.3.2）：释放时**唤醒全部等待者**，
+    大家醒来重新抢，没有先后顺序。只给复现旧实验数字用，默认是
+    FIFO。
+    """
+
+    def __init__(self, cap: int, *, fifo: bool = True) -> None:
         self._cap = max(1, int(cap))
         self._used = 0
+        self._fifo = fifo
         #: 等待者队列，FIFO。每项是一个 future。
         self._waiters: deque[asyncio.Future] = deque()
 
@@ -46,29 +52,47 @@ class SlotPool:
 
     async def acquire(self) -> None:
         """等一个名额。有空位就立刻占一个，没有就排队。"""
-        if not self._waiters and self._used < self._cap:
-            self._used += 1
+        if self._fifo:
+            if not self._waiters and self._used < self._cap:
+                self._used += 1
+                return
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            except asyncio.CancelledError:
+                if fut in self._waiters:
+                    # 还在排队——摘掉，别占着位置。
+                    self._waiters.remove(fut)
+                elif fut.done() and not fut.cancelled():
+                    # 名额已经交到我们手上了，取消发生在之后——
+                    # **要把名额还回去**，否则就漏了一个。
+                    self.release()
+                raise
             return
-        loop = asyncio.get_running_loop()
-        fut = loop.create_future()
-        self._waiters.append(fut)
-        try:
-            await fut
-        except asyncio.CancelledError:
-            if fut in self._waiters:
-                # 还在排队——摘掉，别占着位置。
-                self._waiters.remove(fut)
-            elif fut.done() and not fut.cancelled():
-                # 名额已经交到我们手上了，取消发生在之后——
-                # **要把名额还回去**，否则就漏了一个。
-                self.release()
-            raise
+        # 旧模式：醒来之后重新检查条件（唤醒只是「可能有位置了」）。
+        while True:
+            if self._used < self._cap:
+                self._used += 1
+                return
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            finally:
+                if fut in self._waiters:
+                    self._waiters.remove(fut)
 
     def release(self) -> None:
         """还一个名额。有等待者就立刻交给队首。"""
         if self._used > 0:
             self._used -= 1
-        self._grant()
+        if self._fifo:
+            self._grant()
+        else:
+            self._wake_all()
 
     def set_cap(self, value: int) -> None:
         """改上限。调大就按可用的数量依次唤醒队首。"""
@@ -76,8 +100,11 @@ class SlotPool:
         if new == self._cap:
             return
         self._cap = new
-        if new > self._used:
-            self._grant()
+        if self._fifo:
+            if new > self._used:
+                self._grant()
+        else:
+            self._wake_all()
 
     def _grant(self) -> None:
         """把空出来的名额按队列顺序交出去。"""
@@ -91,3 +118,12 @@ class SlotPool:
             # 看到一个还没扣的空位。
             self._used += 1
             fut.set_result(None)
+
+    def _wake_all(self) -> None:
+        """旧模式：把所有等待者都唤醒，让他们重新抢。"""
+        for fut in list(self._waiters):
+            if not fut.done():
+                try:
+                    fut.set_result(None)
+                except Exception:
+                    pass

@@ -517,9 +517,13 @@ class ConnectionGovernor:
     名额的排队与分配交给 `SlotPool`（FIFO，先来先得）。
     """
 
-    def __init__(self, initial: int = 2, maximum: int = 32) -> None:
+    def __init__(
+        self, initial: int = 2, maximum: int = 32, *, fair_waiters: bool = True
+    ) -> None:
         self.maximum = max(1, maximum)
-        self._pool = SlotPool(max(1, min(initial, self.maximum)))
+        self._pool = SlotPool(
+            max(1, min(initial, self.maximum)), fifo=fair_waiters
+        )
 
     @property
     def limit(self) -> int:
