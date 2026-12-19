@@ -600,21 +600,21 @@ class HTTPDownloader:
             #
             # 已经落盘的字节是对的（它们来自服务器的正确区间），
             # 从头重下会把它们**覆盖**成同一段数据的另一次拷贝——
-            # 分片文件里出现「重放」，合并出来的文件大小正常、
-            # 内容全错。
-            #
+            # 文件里出现「重放」，合并出来的文件大小正常、内容全错。
             # `already` 就是「已经落盘了多少」，`start` 由此推出。
-            # 这里的检查是**第二道闸**：万一上游把 `already` 算错
-            # （比如分片被拆分后重新调度），宁可明确失败，也不
-            # 让它静默覆盖已有数据。
-            if attempt > 0:
-                on_disk = assembler.chunk_bytes_on_disk(chunk.id)
-                if on_disk != already:
-                    raise DownloadError(
-                        DownloadFailure.CONTENT_MISMATCH,
-                        f"重试时盘上字节数（{on_disk}）跟记录的对不上"
-                        f"（{already}）——不能从头重下，会覆盖已下载的数据",
-                    )
+            #
+            # 共享文件模型下没有「分片文件大小」可比了（所有分片共用
+            # 一个文件），改成核对**数据文件本身**是不是还原样：
+            # inode 没变、长度没变。它被删了又建了一个同名的、或者
+            # 被截断了，我们往里写就会写错地方。这是第二道闸——万一
+            # 上游把 `already` 算错（比如分片被拆分后重新调度），宁可
+            # 明确失败，也不让它静默覆盖已有数据。
+            if attempt > 0 and not assembler.data_file_intact():
+                raise DownloadError(
+                    DownloadFailure.CONTENT_MISMATCH,
+                    "数据文件在下载过程中被改动过"
+                    "（被替换或被截断）——不能重试，会覆盖已下载的数据",
+                )
 
             try:
                 return await self._stream_chunk(
@@ -764,9 +764,9 @@ class HTTPDownloader:
                 request_headers, {"Range": f"bytes={start}-{requested_end}"}
             )
 
-        # 分片文件在字节流动前就打开并定位好。
+        # 分片在字节流动前就登记好。
         #
-        # **必须 `resume=False`：这里打开的分片一定是「从头开始」的。**
+        # **必须 `resume=False`**：这里打开的分片一定是「从头开始」的。
         #
         # 流程层已经把「要续传的分片」按 `chunk.bytes_done > 0` 打开过了
         #（见 `DownloadFlow._run_once`）。走到这里还没被打开过的分片，
@@ -781,12 +781,16 @@ class HTTPDownloader:
         # **Windows 上这个坑必现**：上一次下载的分片文件删不掉（文件
         # 被句柄占着，`unlink` 抛 PermissionError），残留活到下一次
         # 下载。macOS 能删掉残留，所以只在 Windows 上复现。
+        #
+        # 共享文件模型下残留的处理方式变了：**不截断**（共享文件不能
+        # 截断，截一刀会毁掉邻居分片的数据），而是靠「这段区间一定
+        # 会被完整重写一遍」来覆盖掉旧字节。
         assembler.open_chunk(
             chunk.id,
             chunk.start,
             resume=False,
-            # 记下「这个分片应该有多长」——合并前要拿它核对盘上的
-            # 分片文件，长度不对就是坏数据。
+            # 记下「这个分片应该有多长」——收尾前要拿它核对账，
+            # 长度不对就是坏数据。
             end_offset=chunk.end,
         )
 

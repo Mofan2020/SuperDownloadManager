@@ -517,10 +517,11 @@ def test_transient_error_starts_a_cooldown(tmp_path: Path) -> None:
         DownloadError(DownloadFailure.NETWORK, "timeout")
     )
     assert flow._error_backoff_until > before, "没有进入冷却期"
-    # 冷却期要有实质长度（约 5 秒）——不是只是往后挪一毫秒
-    assert flow._error_backoff_until - before >= 4.5, (
-        f"冷却期只有 {flow._error_backoff_until - before:.2f}s，太短"
-    )
+    # **第一次错误只冷一小会儿**（1s + 最多 25% 抖动）。
+    # 以前是固定 5 秒——周期 5 秒的限流会跟它对齐，完成时间涨 4.7 倍。
+    # 连续错误的冷却才翻倍加长。
+    cooldown = flow._error_backoff_until - before
+    assert 1.0 <= cooldown <= 2.0, f"首次冷却时长不对：{cooldown:.2f}s"
 
 
 def test_cooldown_prevents_ramp_up(tmp_path: Path) -> None:
@@ -543,6 +544,9 @@ def test_cooldown_prevents_ramp_up(tmp_path: Path) -> None:
     flow._on_transient_error(
         DownloadError(DownloadFailure.STATUS, "HTTP 429", status=429)
     )
+    # 把冷却期钉到远处——这条测的是「冷却期内不加连接」，不该依赖
+    # 跑得多快（自适应退避的首次冷却只有 1 秒）。
+    flow._error_backoff_until = time.monotonic() + 60.0
     # 冷却期内 ramp 不该涨连接
     now = time.monotonic()
     flow._last_progress_at = now

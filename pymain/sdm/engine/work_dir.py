@@ -106,14 +106,53 @@ def partial_path(destination: Path, chunk_id: int) -> Path:
 
 
 def merging_path(destination: Path) -> Path:
-    """合并中的临时目标文件。
+    """合并中的临时目标文件（**旧模型遗留**）。
 
-    **必须留在目标文件旁边。** 合并完要用 `os.replace` 原子替换，
-    而 `os.replace` 不能跨文件系统——工作目录和下载目录分属两个
-    卷时会直接失败。用点开头命名，macOS/Linux 的文件管理器默认
-    隐藏它，不污染用户的下载目录视图。
+    旧模型每个分片一个临时文件，下完之后合并成目标文件——合并用的
+    就是这个路径。现在改成「所有分片直接写进一个文件」（`part_path`），
+    收尾只改名不复制，这个函数没有调用方了。
+
+    保留是为了让升级前的残留文件还能被认出来（`remove_legacy_partials`
+    会顺手清掉它们）。
     """
     return destination.with_name("." + destination.name + ".sdm-merging")
+
+
+def part_path(destination: Path) -> Path:
+    """下载过程中的数据文件：`.<目标名>.sdm-part`。
+
+    **必须留在目标文件旁边。** 收尾那一步是 `os.replace`，而
+    `os.replace` 不能跨文件系统——工作目录和下载目录分属两个卷
+    （下载到外置硬盘时就是这个情况）时会直接失败。
+
+    用点开头命名，macOS/Linux 的文件管理器默认隐藏它，不污染用户的
+    下载目录视图。
+
+    **为什么所有分片共用一个文件。** 旧模型是「每个分片一个文件 +
+    结束时合并」，合并那一步要把整个文件再读一遍、再写一遍——磁盘
+    写入量是文件大小的 2 倍、读取量 1 倍。共用一个文件之后，每个
+    字节只写一遍，收尾只是改名：写入 1 倍、读取 0 倍。
+    """
+    return destination.with_name("." + destination.name + ".sdm-part")
+
+
+def part_identity(destination: Path) -> tuple[int, int] | None:
+    """数据文件的身份：(inode, 设备号)。
+
+    **用来判断「盘上这个文件是不是我们下的那份」。** 共享文件模型
+    下，续传要靠会话文件记住「这个分片下了多少字节」——那份会话
+    文件和盘上的数据文件必须配对。数据文件被删了、被换了一个、
+    或者换了别的下载写进去，inode 就会变，凭它就能认出来，然后
+    老实重新下一遍。
+
+    文件不存在时返回 None。
+    """
+    path = part_path(destination)
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_dev
 
 
 # -- 旧位置的迁移 ---------------------------------------------------

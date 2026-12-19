@@ -56,26 +56,20 @@ def payload():
 
 
 def _downloaded_regions(destination: Path) -> list[tuple[int, int]]:
-    """盘上已经下好的字节区间（按会话文件里的布局算）。
+    """盘上已经下好的字节区间（按会话文件里记的已落盘字节数算）。
 
-    会话文件记着「哪个分片对应哪段字节」，分片文件里是字节本身。
-    两者合起来才是「已经下过哪儿了」。
+    会话文件记着「哪个分片对应哪段字节、各已落盘多少字节」——
+    共享文件模型下下载进度只记在这里。
     """
     session = SessionState.read(destination)
     if session is None:
         return []
-    from sdm.engine import work_dir
 
     regions: list[tuple[int, int]] = []
     for chunk in session.chunks:
-        path = work_dir.adopt_legacy_partial(destination, chunk.id)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
-        if size <= 0:
+        if chunk.bytes_done <= 0:
             continue
-        regions.append((chunk.start, chunk.start + size - 1))
+        regions.append((chunk.start, chunk.start + chunk.bytes_done - 1))
     return regions
 
 

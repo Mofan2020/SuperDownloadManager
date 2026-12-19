@@ -24,6 +24,7 @@ from sdm.engine.download_flow import DownloadFlow, FlowError, FlowFailure
 from sdm.engine.file_assembler import FileAssembler
 from sdm.engine.progress_channel import ProgressChannel
 from sdm.engine.range_planner import RangeStrategy
+from sdm.engine.session_state import SessionState
 from tests.conftest import run_async
 from tests.range_server import QuietErrorMixin, RangeServer
 
@@ -160,8 +161,12 @@ def test_missing_content_length_is_rejected(tmp_path):
 def test_resume_continues_from_existing_partials(tmp_path, server):
     """暂停后恢复要从断点继续，不能从头重下。
 
-    做法：先下到一半停掉，确认分片文件留在盘上，再跑一次，
+    做法：先下到一半停掉，确认数据文件和会话留在盘上，再跑一次，
     最后校验字节完全正确。
+
+    **共享文件模型下续传的依据变了**：以前是「分片文件在盘上有多大」，
+    现在是「会话文件里记的每个分片已落盘多少字节」+「数据文件的
+    身份」。所以这里查的是这两样，不是分片文件。
     """
 
     async def _inner():
@@ -187,12 +192,18 @@ def test_resume_continues_from_existing_partials(tmp_path, server):
 
             from sdm.engine import work_dir
 
-            partials = list(work_dir.work_root().glob("*.sdm.partial-*"))
-            assert partials, "取消后分片文件应该保留，否则续传无从谈起"
+            part = work_dir.part_path(dest)
+            assert part.exists(), "取消后数据文件应该保留，否则续传无从谈起"
             # 取消后不该有合并好的目标文件——那是「下完了」的状态
             assert not dest.exists(), "取消时不该产出目标文件"
-            # 下载目录里不该留下任何辅助文件。
-            assert not list(tmp_path.glob("*.sdm.*")), "下载目录被辅助文件污染了"
+            # 下载目录里不该留下任何**可见**的辅助文件（数据文件是
+            # 点开头的隐藏文件）。
+            visible = [p for p in tmp_path.iterdir() if not p.name.startswith(".")]
+            assert not visible, f"下载目录被辅助文件污染了：{visible}"
+            # 会话文件要记下数据文件的身份，续传时靠它核对。
+            session = SessionState.read(dest)
+            assert session is not None, "取消后会话文件应该保留"
+            assert session.part_identity, "会话里必须记数据文件的身份"
 
             flow2 = DownloadFlow(
                 url=slow.url,
@@ -306,16 +317,24 @@ def test_progress_is_monotonic(tmp_path, server):
 
 
 def test_assembler_merges_at_correct_offsets(tmp_path):
-    """分片合并必须落在正确偏移上。
+    """分片必须落在正确偏移上。
 
-    4 个分片各 100KB，第 i 个分片全填字节 i。合并后第 i 个
+    4 个分片各 100KB，第 i 个分片全填字节 i。落盘后第 i 个
     分片区间的首字节必须等于 i。
+
+    共享文件模型下这一步没有「合并」——分片各写各的偏移，
+    收尾只改名。这条测试守的就是「各写各的」没写歪。
     """
     dest = tmp_path / "assembled.bin"
     assembler = FileAssembler(dest)
     per_chunk = 100 * 1024
     for chunk_id in range(4):
-        assembler.open_chunk(chunk_id, chunk_id * per_chunk)
+        assembler.open_chunk(
+            chunk_id,
+            chunk_id * per_chunk,
+            resume=False,
+            end_offset=(chunk_id + 1) * per_chunk,
+        )
         assembler.append(bytes([chunk_id & 0xFF]) * per_chunk, chunk_id)
     assembler.finalize([0, 1, 2, 3])
 

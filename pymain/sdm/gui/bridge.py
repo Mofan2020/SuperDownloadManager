@@ -426,6 +426,11 @@ class GuiBridge:
         # 把设置推给引擎
         self._apply_engine_setting("set_speed_limit", float(settings.bandwidth_bytes_per_sec))
         self._apply_engine_setting("set_max_threads", settings.threads_default)
+        # 同时活跃任务数上限。**以前是死设置**——设置页能改，
+        # bridge 从来没把它推给引擎，引擎一直用构造时的默认 5。
+        self._apply_engine_setting(
+            "set_max_concurrent_tasks", int(settings.max_concurrent_tasks)
+        )
         # 动态分段的两个旋钮（初始连接数 / 分片上限）。
         self._apply_engine_setting(
             "set_chunk_limits",
@@ -1171,6 +1176,9 @@ class GuiBridge:
         try:
             self._apply_engine_setting("set_speed_limit", float(settings.bandwidth_bytes_per_sec))
             self._apply_engine_setting("set_max_threads", settings.threads_default)
+            self._apply_engine_setting(
+                "set_max_concurrent_tasks", int(settings.max_concurrent_tasks)
+            )
             # **动态分段的两个旋钮**（以前是死设置——界面能改，引擎
             # 压根不读，用户调完发现什么都没变）。
             self._apply_engine_setting(

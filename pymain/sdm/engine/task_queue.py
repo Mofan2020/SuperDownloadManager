@@ -38,8 +38,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import threading
+
+from .slot_pool import SlotPool
 
 #: 每个任务最少分到几条连接。
 #:
@@ -57,64 +58,38 @@ class ConnectionBudget:
     份额切换的瞬间，已经在传的连接砍不断，只有硬池能兜住那一下
     溢出。
 
-    实现跟 `ConnectionGovernor` 一样是「计数器 + 唤醒 future」，
-    不是信号量——信号量不能缩容，而这里 `set_cap` 要能改上限。
+    名额的排队与分配交给 `SlotPool`（FIFO，先来先得）——以前这里
+    是「计数器 + 唤醒全部等待者」，大家醒来重新抢，没有顺序可言。
     """
 
     def __init__(self, cap: int) -> None:
-        self.cap = max(1, cap)
-        self._used = 0
-        #: 正在等名额的协程。每个一个 future。
-        self._waiters: list[asyncio.Future] = []
+        self._pool = SlotPool(cap)
+
+    @property
+    def cap(self) -> int:
+        return self._pool.cap
 
     @property
     def used(self) -> int:
         """当前占用的连接数。"""
-        return self._used
+        return self._pool.used
 
     @property
     def available(self) -> int:
         """还能再拿几条。"""
-        return max(0, self.cap - self._used)
+        return self._pool.available
 
     async def acquire(self) -> None:
-        """等一个连接名额。
-
-        **醒来之后一定要重新检查条件。** 唤醒只是「可能有位置了」
-        的信号，不是「位置归你了」——几个等待者会同时醒来抢。
-        """
-        while self._used >= self.cap:
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            self._waiters.append(fut)
-            try:
-                await fut
-            finally:
-                if fut in self._waiters:
-                    self._waiters.remove(fut)
-        self._used += 1
+        """等一个连接名额。"""
+        await self._pool.acquire()
 
     def release(self) -> None:
         """归还一个名额。"""
-        self._used = max(0, self._used - 1)
-        self._wake()
+        self._pool.release()
 
     def set_cap(self, value: int) -> None:
         """改上限。已经占着的连接不受影响（下次申请时按新上限算）。"""
-        new = max(1, value)
-        if new == self.cap:
-            return
-        self.cap = new
-        self._wake()
-
-    def _wake(self) -> None:
-        """唤醒所有等名额的协程。它们醒来后会重新检查条件。"""
-        for fut in list(self._waiters):
-            if not fut.done():
-                try:
-                    fut.set_result(None)
-                except Exception:
-                    pass
+        self._pool.set_cap(value)
 
 
 class TaskQueue:

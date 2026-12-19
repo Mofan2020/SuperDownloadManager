@@ -257,53 +257,106 @@ def test_correct_server_still_downloads_correctly(bad_server, tmp_path: Path) ->
 
 
 def test_corrupt_file_never_reaches_the_destination(tmp_path: Path) -> None:
-    """更硬的一条：**任何分片内容跟它自己区间对不上时，一律不合并**。
+    """更硬的一条：**任何分片内容跟它自己区间对不上时，一律不落盘**。
 
-    这条不依赖服务器行为——它直接检查合并前的分片内容。
+    这条不依赖服务器行为——它直接检查落盘的内容。
     跟上面几条互补：上面测的是「引擎怎么反应」，
     这条测的是「坏数据有没有可能流进最终文件」。
+
+    共享文件模型下这个保证来自两处：
+
+    1. **每个分片写在自己的绝对偏移上**——区间互不重叠，
+       一个分片的字节落不到邻居的区间里。
+    2. **收尾前核对每个分片的记账写入量 == 区间长度**——少一个
+       字节就是「这段没下完」，那一段会是零，大小正常、内容全错。
+
+    所以这里断言两件事：区间确实分开了（同样的内容写进两个区间，
+    读回来还是两段），以及长度不对时收尾直接失败。
     """
-    from sdm.engine.file_assembler import FileAssembler
+    from sdm.engine.file_assembler import AssemblerError, FileAssembler
 
     dest = tmp_path / "assembled.bin"
     assembler = FileAssembler(dest)
-    assembler.open_chunk(0, 0, resume=False)
-    assembler.open_chunk(1, 1000, resume=False)
+    assembler.open_chunk(0, 0, resume=False, end_offset=1000)
+    assembler.open_chunk(1, 1000, resume=False, end_offset=2000)
     # 两个分片都装「文件开头」的内容——模拟服务器发错数据
     assembler.append(b"\xAA" * 1000, 0)
     assembler.append(b"\xAA" * 1000, 1)
 
-    # 合并后两个区间的内容必然相同——真实的服务器数据不会这样
     assembler.finalize([0, 1])
     data = dest.read_bytes()
     assert data[0:1000] == data[1000:2000], (
-        "两个不同区间的分片内容完全相同——合并逻辑没有真正区分区间"
+        "两个不同区间的分片内容完全相同——落盘逻辑没有真正区分区间"
     )
 
+    # **少一个字节就必须失败。** 那一个字节对应的区间会是零，
+    # 文件大小看着对，内容全错。
+    short = FileAssembler(tmp_path / "short.bin")
+    short.open_chunk(0, 0, resume=False, end_offset=1000)
+    short.append(b"\xAA" * 999, 0)
+    with pytest.raises(AssemblerError):
+        short.finalize([0])
 
-def test_partial_file_longer_than_chunk_does_not_overflow_neighbour(
-    tmp_path: Path,
-) -> None:
-    """分片临时文件比它的区间长时，不能溢出覆盖相邻分片。
 
-    `finalize` 用 `copyfileobj` 拷分片内容，**不限长度**——
-    分片文件多长就写多长，会盖掉下一个分片的数据。
+def test_chunk_writes_land_at_their_own_offsets(tmp_path: Path) -> None:
+    """分片按绝对偏移写——交错的写入不会串位。
+
+    这是共享文件模型的核心不变式：**分片区间互不重叠，所以并发写
+    同一个文件的不同偏移是安全的。**
+
+    旧模型里这条不成立（旧模型每个分片一个文件，位置天然隔离），
+    换成共享文件后它必须由测试守住——串位了就是「大小正常、
+    内容全错」。
     """
     from sdm.engine.file_assembler import FileAssembler
 
-    dest = tmp_path / "overflow.bin"
+    dest = tmp_path / "offsets.bin"
     assembler = FileAssembler(dest)
-    assembler.open_chunk(0, 0, resume=False)
-    assembler.open_chunk(1, 1000, resume=False)
-    assembler.append(b"\xAA" * 1000, 0)
-    assembler.append(b"\xBB" * 1000, 1)
-    # 分片 0 的临时文件多出 200 字节（残留 / 记账多算）
-    path = assembler.partial_path(0)
-    with open(path, "ab") as fh:
-        fh.write(b"\xCC" * 200)
-
+    assembler.open_chunk(0, 0, resume=False, end_offset=4)
+    assembler.open_chunk(1, 4, resume=False, end_offset=8)
+    # 交错写：先写分片 1 的前半，再写分片 0，再写分片 1 的后半
+    assembler.append(b"ef", 1)
+    assembler.append(b"ab", 0)
+    assembler.append(b"cd", 0)
+    assembler.append(b"gh", 1)
     assembler.finalize([0, 1])
-    data = dest.read_bytes()
-    assert data[1000:1200] == b"\xBB" * 200, (
-        "分片 0 的残留字节覆盖了分片 1 的内容"
-    )
+
+    assert dest.read_bytes() == b"abcdefgh"
+
+
+def test_writes_beyond_the_chunk_limit_are_dropped(tmp_path: Path) -> None:
+    """写超了分片区间的字节必须丢掉。
+
+    动态分段会把一个在途分片对半拆开——旧分片的区间随之缩短。
+    那一路传输的 HTTP 请求已经带着旧的 Range 发出去了，服务器还会
+    继续发字节。照单全收，这些字节就写到了新分片的区间里。
+
+    共享文件模型下这更危险：写超了会**直接盖掉邻居分片的数据**。
+
+    这里复现完整的拆分：分片 0 = [0,4) 被拆成 [0,2) 和新分片
+    [2,4)；老连接继续发字节，写超的部分必须被丢掉；新分片重下
+    自己那段。
+    """
+    from sdm.engine.file_assembler import FileAssembler
+
+    dest = tmp_path / "limited.bin"
+    assembler = FileAssembler(dest)
+    assembler.open_chunk(0, 0, resume=False, end_offset=4)
+    assembler.open_chunk(2, 4, resume=False, end_offset=8)
+    assembler.append(b"ab", 0)
+
+    # 拆分：分片 0 变 [0,2)，新分片 1 接手 [2,4)
+    assembler.set_chunk_length(0, 2)
+    assembler.open_chunk(1, 2, resume=False, end_offset=4)
+
+    # 老连接继续发字节——上限已经是 2 了
+    written, truncated = assembler.append_limited(b"cdef", 0, limit=2)
+    assert truncated, "写超上限必须被截断"
+    assert written == 0, "上限之内没有空间了，不该写入任何字节"
+
+    # 新分片重下自己那段；邻居分片不受影响
+    assembler.append(b"XY", 1)
+    assembler.append(b"efgh", 2)
+    assembler.finalize([0, 1, 2])
+
+    assert dest.read_bytes() == b"abXYefgh"

@@ -137,33 +137,68 @@ class TestLegacyMigration:
 
 
 class TestAssemblerWritesToWorkDir:
-    def test_partial_files_are_not_in_the_download_dir(self, tmp_path: Path) -> None:
-        """分片文件必须写到工作目录里去。"""
+    def test_data_file_is_hidden_next_to_the_destination(self, tmp_path: Path) -> None:
+        """数据文件写在目标文件旁边，且名字以点开头（隐藏）。
+
+        **为什么必须在目标目录旁边**：`os.replace` 不能跨文件系统。
+        数据文件在工作目录、目标在下载目录、两者分属两个卷时
+        （下载到外置硬盘就是这个情况），改名会直接失败——下载完了
+        却交不出文件。
+
+        点开头命名：macOS/Linux 的文件管理器默认隐藏它，不污染用户
+        的下载目录视图。
+        """
         dest = tmp_path / "movie.mkv"
         assembler = FileAssembler(dest)
-        assembler.open_chunk(0, 0)
+        assembler.open_chunk(0, 0, end_offset=5)
         assembler.append(b"hello", 0)
 
-        assert not list(tmp_path.glob("*.sdm.*")), "下载目录被分片文件污染了"
-        partial = work_dir.partial_path(dest, 0)
-        assert partial.exists()
-        assert partial.read_bytes() == b"hello"
+        part = work_dir.part_path(dest)
+        assert part.exists()
+        # 写入在 Python 的缓冲里——**flush 之后**别的读者才看得到。
+        # （这正是「写完立刻读回来」能成立的原因，POSIX 语义保证：
+        # 同一个进程内 flush 过的数据马上可读。）
+        assembler.flush_durable()
+        assert part.read_bytes() == b"hello"
+        assert part.name.startswith("."), f"数据文件应当是隐藏文件：{part.name}"
 
-    def test_finalize_merges_from_the_work_dir(self, tmp_path: Path) -> None:
-        """合并要从工作目录读分片，结果写回下载目录。"""
+    def test_no_visible_leftovers_in_the_download_dir(self, tmp_path: Path) -> None:
+        """下载目录里不该出现**用户能看见的**残留。
+
+        数据文件是点开头的隐藏文件（上一条已断言），收尾后它被改名
+        成目标文件——所以目录里最终只剩用户要的那一个文件。
+        """
         dest = tmp_path / "movie.mkv"
         assembler = FileAssembler(dest)
-        assembler.open_chunk(0, 0)
-        assembler.open_chunk(1, 4)
+        assembler.open_chunk(0, 0, end_offset=4)
+        assembler.open_chunk(1, 4, end_offset=8)
+        assembler.append(b"abcd", 0)
+        assembler.append(b"efgh", 1)
+        assembler.finalize([0, 1])
+
+        assert dest.read_bytes() == b"abcdefgh"
+        # 除了目标文件，目录里不该有别的**可见**文件（数据文件是
+        # 点开头的隐藏文件，收尾时被改名成目标文件了）。
+        visible = [p for p in tmp_path.iterdir() if not p.name.startswith(".") and p != dest]
+        assert not visible, f"下载目录有可见残留：{visible}"
+        # 数据文件被改名成目标文件了，不该还在。
+        assert not work_dir.part_path(dest).exists()
+
+    def test_finalize_renames_the_data_file(self, tmp_path: Path) -> None:
+        """收尾是改名，不是复制——磁盘写入量因此是文件大小的 1 倍。
+
+        旧模型是「分片文件 + 合并复制」，写 2 遍、读 1 遍。
+        """
+        dest = tmp_path / "movie.mkv"
+        assembler = FileAssembler(dest)
+        assembler.open_chunk(0, 0, end_offset=4)
+        assembler.open_chunk(1, 4, end_offset=8)
         assembler.append(b"abcd", 0)
         assembler.append(b"efgh", 1)
         assembler.finalize([0, 1])
 
         assert dest.read_bytes() == b"abcdefgh"
         assert not list(tmp_path.glob("*.sdm.*")), "下载目录有残留"
-        # 分片文件用完就删。
-        assert not work_dir.partial_path(dest, 0).exists()
-        assert not work_dir.partial_path(dest, 1).exists()
 
 
 class TestSessionAndSidecarPaths:

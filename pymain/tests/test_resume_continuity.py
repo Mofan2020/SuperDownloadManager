@@ -52,22 +52,21 @@ def payload():
 
 
 def _downloaded_regions(destination: Path) -> list[tuple[int, int]]:
-    """盘上已经下好的字节区间（按会话文件里的布局算）。"""
-    from sdm.engine import work_dir
+    """盘上已经下好的字节区间（按会话文件里记的已落盘字节数算）。
 
+    **共享文件模型下「下了多少」记在会话文件里**，不再从分片文件
+    的大小反推（盘上只有一个数据文件，长度是整份文件的长度）。
+    写会话前先 fsync 过数据文件，所以这里记的数小于等于盘上真实
+    存在的字节数。
+    """
     session = SessionState.read(destination)
     if session is None:
         return []
     regions: list[tuple[int, int]] = []
     for chunk in session.chunks:
-        path = work_dir.adopt_legacy_partial(destination, chunk.id)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
-        if size <= 0:
+        if chunk.bytes_done <= 0:
             continue
-        regions.append((chunk.start, chunk.start + size - 1))
+        regions.append((chunk.start, chunk.start + chunk.bytes_done - 1))
     return regions
 
 
@@ -307,20 +306,18 @@ def test_resume_during_task_finalization_still_starts(tmp_path, payload):
 
 
 def test_stale_partial_file_does_not_block_a_fresh_download(tmp_path, payload):
-    """**盘上残留的分片文件不能让新下载把它当成「已经下好的字节」。**
+    """**盘上残留的数据文件不能让新下载把它当成「已经下好的字节」。**
 
-    残留的分片文件很常见：取消过的下载、用户清理目录没清干净、
-    **Windows 上文件被句柄占着删不掉**（`unlink` 抛
-    PermissionError，重试 20 次也没用）。
+    残留很常见：取消过的下载、用户清理目录没清干净、**Windows 上
+    文件被句柄占着删不掉**（`unlink` 抛 PermissionError）。
 
     后果有两条，第二条更狠：
 
-    1. 新下载**跳过**那个分片（`start >= chunk.end` 直接返回），
-       但规划器里的 `bytes_done` 还是 0 → `all_complete()` 永远不
-       成立 → **worker 无限空转，下载永远卡在「下载中」**。
-    2. 就算没卡住，合并出来的是**旧内容 + 新内容**的拼接，静默损坏。
+    1. 新下载把残留的字节当成已下好的 → 对应的分片被跳过。
+    2. 就算没卡住，落盘的也是**旧内容 + 新内容**的拼接，静默损坏。
 
-    修法：不靠删除，靠**截断**——从头开始的分片把残留清零。
+    共享文件模型下的修法：**全新下载把数据文件整体重建**
+    （`open_part(fresh=True)` 先删再建），不留任何旧字节。
     """
     from sdm.engine import work_dir
     from sdm.engine.download_flow import DownloadFlow
@@ -328,18 +325,17 @@ def test_stale_partial_file_does_not_block_a_fresh_download(tmp_path, payload):
     dest = tmp_path / "payload.bin"
     server = LinkServer(payload)
     try:
-        # 造一个残留的分片文件：旧内容、正确的大小（128KB）。
-        leftover = work_dir.partial_path(dest, 0)
+        # 造一个残留的数据文件：旧内容、跟目标一样大。
+        leftover = work_dir.part_path(dest)
         leftover.parent.mkdir(parents=True, exist_ok=True)
-        leftover.write_bytes(bytes(128 * 1024))
+        leftover.write_bytes(bytes(len(payload)))
 
         async def _inner():
             flow = DownloadFlow(url=server.url, destination=dest)
-            # **限时**：坏实现下这个调用会永远不返回（worker 空转），
-            # 不能让测试挂死——挂死比失败难查得多。
+            # **限时**：坏实现下这个调用可能永远不返回，不能让测试挂死。
             await asyncio.wait_for(flow.run(), timeout=30)
             assert dest.read_bytes() == payload, (
-                "合并出来的文件跟源不一致——残留的分片字节被混进去了"
+                "落盘的文件跟源不一致——残留的字节被混进去了"
             )
 
         run_with_timeout(_inner)
@@ -382,11 +378,11 @@ def test_leftover_split_chunks_do_not_corrupt_a_new_download(tmp_path, payload, 
     dest = tmp_path / "payload.bin"
     server = LinkServer(payload)
     try:
-        # **模拟 Windows：分片文件被句柄占着，删不掉。**
+        # **模拟 Windows：数据文件被句柄占着，删不掉。**
         real_unlink = pathlib.Path.unlink
 
         def _fake_unlink(self, missing_ok=False):
-            if ".sdm.partial-" in self.name:
+            if self.name.endswith(".sdm-part"):
                 raise PermissionError(
                     13, "另一个进程正在使用此文件，进程无法访问它"
                 )
@@ -394,14 +390,10 @@ def test_leftover_split_chunks_do_not_corrupt_a_new_download(tmp_path, payload, 
 
         monkeypatch.setattr(pathlib.Path, "unlink", _fake_unlink)
 
-        # 造出「上一轮下载」留下的分片文件。
-        #
-        # 初始分片是 0、1，动态分段切出来的往后排——这里多留几个，
-        # 不去猜具体切了几刀（切法跟并发调度有关，会变）。
-        for chunk_id in range(8):
-            leftover = work_dir.partial_path(dest, chunk_id)
-            leftover.parent.mkdir(parents=True, exist_ok=True)
-            leftover.write_bytes(b"OLD-CONTENT" * 64)
+        # 造出「上一轮下载」留下的数据文件（旧内容）。
+        leftover = work_dir.part_path(dest)
+        leftover.parent.mkdir(parents=True, exist_ok=True)
+        leftover.write_bytes(b"OLD-CONTENT" * 64)
 
         async def _inner():
             flow = DownloadFlow(url=server.url, destination=dest)
@@ -411,7 +403,7 @@ def test_leftover_split_chunks_do_not_corrupt_a_new_download(tmp_path, payload, 
                 f"长度不对：{len(got)} != {len(payload)}"
             )
             assert _digest(got) == _digest(payload), (
-                "内容不对——残留的分片字节被混进去了"
+                "内容不对——残留的字节被混进去了"
                 f"（第一处不同的偏移：{_first_diff(got, payload)}）"
             )
 

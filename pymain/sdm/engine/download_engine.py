@@ -452,6 +452,9 @@ class DownloadEngine:
         self._slot_queue.set_parallelism_cap(clamped)
         self._budget.set_cap(clamped)
         self._sync_chunk_cap()
+        # **改完上限要立刻重算份额。** 不然运行中任务的份额还是
+        # 旧值，要等这一批分片全部下完才降下来。
+        self._rebalance_slots()
 
     def set_chunk_limits(self, initial_connections: int, max_chunks: int) -> None:
         """设置页的「初始连接数 / 分片上限」——**以前这两个是死设置**。
@@ -787,11 +790,14 @@ class DownloadEngine:
         """
         if task_id not in self._queue:
             return
+        # **未知的 position 什么都不做。** 以前 else 分支是 append，
+        # 传错一个值就静默把任务丢到队尾——用户看不出来，队列顺序
+        # 却变了。
+        if position not in ("top", "bottom"):
+            return
         self._queue.remove(task_id)
         if position == "top":
             self._queue.insert(0, task_id)
-        elif position == "bottom":
-            self._queue.append(task_id)
         else:
             self._queue.append(task_id)
         self._refresh_queue_positions()
@@ -1066,9 +1072,15 @@ class DownloadEngine:
         限流，两个任务一起失败。
 
         任务开始和结束都要重算一次。
+
+        **暂停的任务跳过**：它们已经被摘出「正在下载」的份额账
+        （`pause()` 里 `update_state(..., "paused")`），这里再給
+        它们分份额就等于又把那份名额占回去了。
         """
         for task_id, live in list(self.live.items()):
             if live.flow is None:
+                continue
+            if live.paused:
                 continue
             share = self._slot_queue.available_slots(task_id)
             self._slot_queue.reserve(task_id, share)
@@ -1396,6 +1408,14 @@ class DownloadEngine:
         summary.state = TaskState.PAUSED.value
         # 暂停了就不是「连接中」了。
         summary.connecting = False
+        # **暂停之后立刻把它从「正在下载」的份额账里摘出来。**
+        #
+        # 以前这里只改了 summary.state，队列账里它还是 downloading——
+        # 在 `_run_task` 的 finally 跑完之前，别的任务算份额时会把
+        # 它算进去，白占一份。暂停的时间越久（用户手动暂停）窗口
+        # 越大，其余任务的并发会被压低。
+        self._slot_queue.update_state(task_id, "paused")
+        self._rebalance_slots()
         # 暂停也要清 EMA 缓存——恢复后第一帧不该带着暂停前的
         # 旧速度往下衰减（Swift v1.0.7 的 bug 就是这个）。
         self._zero_speed(summary)
@@ -1523,7 +1543,17 @@ class DownloadEngine:
         if summary is None:
             return
         base = Path(summary.destination)
-        # 工作目录里的分片。
+        if not base.name:
+            # 没登记目标路径的占位摘要（测试、或者还没解析出文件名的
+            # 任务）——没有文件可清。
+            return
+        # 共享文件模型的数据文件（目标文件旁边的隐藏文件）。
+        work_dir_part = work_dir.part_path(base)
+        try:
+            _unlink_with_retry(work_dir_part)
+        except OSError:
+            pass
+        # 旧模型遗留：工作目录里的每分片临时文件。
         try:
             for path in work_root().glob(task_key(base) + PARTIAL_INFIX + "*"):
                 _unlink_with_retry(path)
@@ -1659,29 +1689,34 @@ class DownloadEngine:
 
         只取**头部**的几段，每段最多 4KB——够认亲，又不至于把
         文件读一遍。取样失败就当没有样本（退回 ETag 判断）。
+
+        **共享文件模型下按绝对偏移读。** 所有分片写进同一个数据文件
+        （`work_dir.part_path`），样本就是这个文件里
+        `[chunk.start, chunk.start + bytes_done)` 的一段。
+
+        已下载字节数取**会话文件里记的已落盘字节数**——写会话前先
+        fsync 过数据文件，所以这个数小于等于盘上真实存在的字节数。
+        旧模型里这里取的是分片文件的大小（「以盘上的文件为准」）；
+        共享文件只有一个长度，没法从它反推每个分片各下了多少。
         """
         from .expired_link import RelinkSample
 
         if session is None:
+            return []
+        part = work_dir.part_path(destination)
+        if not part.exists():
             return []
         samples: list[RelinkSample] = []
         per_sample = 4096
         for chunk in sorted(session.chunks, key=lambda c: c.start):
             if len(samples) >= 3:
                 break
-            path = work_dir.adopt_legacy_partial(destination, chunk.id)
+            on_disk = min(int(chunk.bytes_done or 0), chunk.size)
+            if on_disk <= 0:
+                continue
             try:
-                if not path.exists():
-                    continue
-                # **已下载的字节数以盘上的文件为准，不以会话文件为准。**
-                # 会话文件里的 `bytes_done` 只有分片**整个下完**时
-                # 才是准的（流程层在分片完成时才把它顶到末尾），
-                # 下了一半的分片在会话文件里记的是 0——照它取样会
-                # 一个样本都取不到。
-                on_disk = path.stat().st_size
-                if on_disk <= 0:
-                    continue
-                with path.open("rb") as handle:
+                with part.open("rb") as handle:
+                    handle.seek(chunk.start)
                     data = handle.read(min(per_sample, on_disk))
             except OSError:
                 continue

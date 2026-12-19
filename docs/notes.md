@@ -2455,4 +2455,113 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 来自那些用例——每个行为一条断言，直接对着实现写，不需要先把源码改坏一遍
 才知道断言有没有写空。
 
+## 2026-12-19 · 引擎重做：单文件直写（SSD 保护）、自适应退避、六个缺陷
+
+### 1. 落盘模型：每分片一文件 + 收尾合并 → 单文件共享直写
+
+**旧模型的写放大是 3 倍。** 实测（32 MB 文件）：分片写 1.00×，收尾合并
+还要读 1.00× 写 1.00×，合计磁盘 I/O 是文件大小的 **3.00 倍**。4 GB 的
+大文件光是「下载完合并一下」就要白写 4 GB 到 SSD 上——SSD 的 TBW 有限，
+这部分是无谓的磨损。
+
+**新模型**：所有分片写进目标文件旁边的同一个预分配数据文件
+`.<目标名>.sdm-part`（点开头、隐藏，与目标同目录——`os.replace`
+不能跨卷），按**绝对偏移**写。收尾只做一次 `os.replace` 改名，不复制
+任何字节。实测同文件：
+
+| | 写 | 读 | 合计 |
+|---|---|---|---|
+| 旧模型 | 2.00× | 1.00× | 3.00× |
+| 新模型 | 1.00× | 0.00× | 1.00× |
+
+安全性的来源从「每片独立文件互不干扰」换成三条：
+
+- 分片区间不重叠，按绝对偏移写；
+- `append_limited` 按 `[chunk.start, chunk.start + 本分片长度)` **截断
+  超出的字节**——写多了也盖不到邻居；
+- 收尾前核对记账写入量 == 区间长度。
+
+**续传真相从「分片文件大小」迁到会话文件。** 会话里每片记已落盘字节数
+（`bytes_done`），靠「**先 fsync 数据文件，再写会话文件**」保证会话里的
+数只会比盘上少，不会多。会话版本升到 2，多存一份数据文件的
+`part_identity`（inode, dev）用来配对——文件被换掉了（比如用户手动改过）
+就丢掉会话从头下。
+
+动态拆分在新模型里**不能截断文件**（会毁邻居数据）：改成把记账长度
+改小，并把 `_chunk_written` / `_chunk_durable` 压到新区间长度；与写分片
+共用同一把 per-chunk 锁，不会一边写一边改边界。
+
+旧模型遗留的 `partial_path`、`adopt_legacy_partial`、`merging_path`、
+`PARTIAL_INFIX` 仅作识别/清理用，不再参与写入。
+
+### 2. 自适应退避（代替固定 5 秒冷却）
+
+**固定 5 秒会跟服务器故障周期对齐。** 对照实验（102 次正式实验之一）：
+周期 5 秒的限流下，「减半 + 固定 5 秒」把完成时间从 11.70 秒拖到 55.14
+秒（4.7 倍）；关掉退避的对照组虽然 429 更多，却快得多。
+
+**新规则**（`DownloadFlow._on_transient_error`）：
+
+- 连续错误越多冷却越长：1s → 2s → 4s → 8s → 16s，封顶 30 秒；
+- 冷却时长加最多 25% 的随机抖动（避免所有分片同时解冻再撞一次）；
+- 尊重服务器的 `Retry-After`（取 max）；
+- 减半**按 1 秒时间窗口聚合**：32 个连接同时 429 只会减半一次，不会
+  32→16→8→…→1；连接数 ≤ 2 时不再减半；
+- 稳定 30 秒（有进度进来）则错误计数归零。
+
+### 3. 六个缺陷（都有带 D 编号的回归测试，在 `tests/test_engine_defects.py`）
+
+- **D1 暂停白占份额**：`TaskQueue.update_state()` 从来没有调用方。`pause()`
+  现在同步 `update_state(task_id, "paused")` 并 `_rebalance_slots()`；重算时
+  跳过 `live.paused` 的任务。以前暂停后要等 `_run_task` 的 finally 才把份额
+  让出来，期间别的任务按 16 条被压着跑。
+- **D2 改线程上限不重算份额**：`set_max_threads()` 末尾加
+  `_rebalance_slots()`。以前调小后要等当前一批分片下完才降。
+- **D12 `move_task` 未知 position**：`else` 分支以前是 `append`——传错值
+  静默放到队尾。现在未知 position 直接返回，不动队列。
+- **D5 `max_concurrent_tasks` 是死设置**：`bridge.bootstrap()` 和
+  `save_settings()` 都没推给引擎。两处补 `_apply_engine_setting(
+  "set_max_concurrent_tasks", ...)`。设置项现在真的改并发任务数了。
+- **D6 `DynamicPlanner.restore()` 不校验会话布局**：会话文件是磁盘上的
+  JSON，可能损坏或被改过。现在校验：id 不重复、`start < end`、
+  `end <= content_length`、按 start 排序后从 0 首尾相接铺满、`bytes_done`
+  在区间内。不合法抛 `InvalidSessionLayout`，`_prepare_planner` 捕获取消
+  会话、从头重新下载。以前越界/重叠的布局会产出「大小正常、内容全错」。
+- **D3 FIFO 名额池**：`ConnectionBudget` 和 `ConnectionGovernor` 以前各自
+  实现「计数器 + 唤醒全部等待者」，醒来重抢、没有顺序。现在共用新的
+  `sdm/engine/slot_pool.py`（`SlotPool`）：`release()` 直接把名额交给队首
+  并先加 `used` 再 `set_result`；等待者取消时出队；若名额已交割则
+  `release()` 还回去；`set_cap()` 调大按数量依次唤醒队首。
+
+### 4. 顺带修掉
+
+- `_collect_relink_samples` 还在用旧的 `adopt_legacy_partial` 按分片文件
+  取样；改成按绝对偏移读共享数据文件，样本长度取会话里的 `bytes_done`。
+- `_discard_partials` 补删共享数据文件；`summary.destination` 为空名时
+  `part_path` 会 `ValueError`（`Path(".")`），加空名守卫。
+- 测试里对「下载目录不许有辅助文件」的断言改成「不许有**可见的**辅助
+  文件」——数据文件是点开头的隐藏文件。`_downloaded_regions` 这类按分片
+  文件大小算进度的辅助函数改为读会话里的 `bytes_done`。
+
+### 5. 测试与验证
+
+- 全量：`pytest tests -q` 1002 条收集、3 条跳过，其余通过（exit 0）；`ruff check` 全过。
+- 新增：`tests/test_write_amplification.py`（4 条）、
+  `tests/test_engine_defects.py`（D1/D2/D12/D5/D6/D3/D4 共 14 条）。
+- 改写的旧契约测试：`test_download_integrity`、`test_work_dir`、
+  `test_chunk_elapsed`、`test_engine_e2e`、`test_concurrency`、
+  `test_relink`、`test_resume_continuity`、`test_risk_acceptance`、
+  `test_windows_semantics`。
+
+### 6. 已知未做 / 兼容性
+
+- **升级后进行中的下载会从头重下**：旧分片文件不再采用（会漏在下载目录
+  的隐藏文件也会被新的 `_prepare_planner` 当残留），只有带有共享数据文件
+  身份字段的 v2 会话才续传。这是有意的升级代价。
+- 设置页还没有「写放大」的展示（`bytes_written_total` 已经记在
+  `FileAssembler`，界面没接）。
+- 旧的 `tests/test_relink.py` 等不再依赖分片文件；`work_dir.adopt_legacy_partial`
+  与 `merging_path` 仍留在代码里仅用于识别/清理遗留。
+
+
 

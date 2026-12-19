@@ -27,6 +27,20 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
+from .slot_pool import SlotPool
+
+
+class InvalidSessionLayout(ValueError):
+    """会话文件里的分片布局不合法。
+
+    会话文件是磁盘上的 JSON，可能被手工改过、可能损坏、可能是
+    上一个版本的残留。布局不合法（越界、重叠、有空洞）时**不能**
+    硬用它：分片写进错误的偏移，落盘的文件大小正常、内容全错。
+
+    调用方（`DownloadFlow._prepare_planner`）捕获取消会话、
+    从头重新下载。
+    """
+
 
 @dataclass
 class Chunk:
@@ -192,7 +206,49 @@ class DynamicPlanner:
 
         恢复出来的分片**全部进待办队列**——已完成的部分靠
         `bytes_done` 跳过，没完成的重新排队。
+
+        **先校验布局。** 会话文件是磁盘上的 JSON，可能被手工改过、
+        损坏、或者来自另一个版本。布局不合法时直接抛
+        `InvalidSessionLayout`，**不要**硬用它——分片会被写到错误
+        的偏移上，产出一个大小正常、内容全错的文件。
+
+        校验：分片非空、id 不重复、每片 `start < end`、
+        `end <= content_length`、按 start 排序后从 0 开始首尾相接
+        铺满 `[0, content_length)`（既无空洞也无重叠）、`bytes_done`
+        落在 `[0, size]`。
         """
+        if not chunks:
+            raise InvalidSessionLayout("会话里一个分片都没有")
+        seen_ids: set[int] = set()
+        for chunk in chunks:
+            if chunk.id in seen_ids:
+                raise InvalidSessionLayout(f"分片 id 重复：{chunk.id}")
+            seen_ids.add(chunk.id)
+            if chunk.start < 0 or chunk.end <= chunk.start:
+                raise InvalidSessionLayout(
+                    f"分片 {chunk.id} 的区间不合法：[{chunk.start}, {chunk.end})"
+                )
+            if self.content_length and chunk.end > self.content_length:
+                raise InvalidSessionLayout(
+                    f"分片 {chunk.id} 越界：end={chunk.end} > 总长 {self.content_length}"
+                )
+            if chunk.bytes_done < 0 or chunk.bytes_done > chunk.size:
+                raise InvalidSessionLayout(
+                    f"分片 {chunk.id} 的 bytes_done={chunk.bytes_done} 超出区间"
+                )
+        ordered = sorted(chunks, key=lambda c: c.start)
+        cursor = 0
+        for chunk in ordered:
+            if chunk.start != cursor:
+                raise InvalidSessionLayout(
+                    f"分片 {chunk.id} 的起点是 {chunk.start}，应为 {cursor}"
+                    "（布局有空洞或重叠）"
+                )
+            cursor = chunk.end
+        if self.content_length and cursor != self.content_length:
+            raise InvalidSessionLayout(
+                f"分片合计 {cursor} 字节，与总长 {self.content_length} 不一致"
+            )
         with self._lock:
             self._chunks.clear()
             self._pending.clear()
@@ -458,81 +514,33 @@ class ConnectionGovernor:
     **初始连接数保守**（默认 2），随下载推进逐步放开；出现错误就
     收回来——服务器在报错的时候继续加连接只会让它更糟。
 
-    实现上不是信号量（信号量不能缩容），而是一个「当前允许几个
-    同时下载」的计数器 + 一个唤醒事件。
+    名额的排队与分配交给 `SlotPool`（FIFO，先来先得）。
     """
 
     def __init__(self, initial: int = 2, maximum: int = 32) -> None:
         self.maximum = max(1, maximum)
-        self._limit = max(1, min(initial, self.maximum))
-        self._running = 0
-        #: 正在等名额的协程。每个一个 future。
-        #:
-        #: **为什么不用 `asyncio.Event`。** `Event` 是个「粘性的标志位」：
-        #: `set()` 之后标志一直是 True，除非有人记得 `clear()`。而这里
-        #: 真正需要的语义是「**通知一下，让所有等待者重新检查条件**」——
-        #: 两者本来就不一样，中间那层 `clear()` 全靠调用方记得写。
-        #:
-        #: 自己管 future 列表就把这件事写进了代码结构里：
-        #:
-        #: - `set_result` 唤醒所有等待者（不取消任何一个）。
-        #: - 醒来之后**重新检查条件**，不够就再等。
-        #: - 不用再绑事件循环（`Event` 要绑，future 不用）。
-        #:
-        #: （曾经怀疑这里有丢唤醒导致的死锁。推演下来不是：单线程事件
-        #: 循环里「检查条件」和 `clear()` 之间没有 await，`release()`
-        #: 插不进来。真正的挂死原因见 `docs/notes.md`。）
-        self._waiters: list[asyncio.Future] = []
+        self._pool = SlotPool(max(1, min(initial, self.maximum)))
 
     @property
     def limit(self) -> int:
-        return self._limit
+        return self._pool.cap
 
     @property
     def running(self) -> int:
-        return self._running
+        return self._pool.used
 
     def set_limit(self, value: int) -> None:
         new = max(1, min(self.maximum, value))
-        if new == self._limit:
+        if new == self._pool.cap:
             return
-        self._limit = new
-        self._wake()
-
-    def _wake(self) -> None:
-        """唤醒所有等名额的协程。
-
-        它们醒来后会**重新检查条件**——名额够了就抢到，不够就继续
-        等。所以「唤醒」不需要携带「有几个名额」这种信息。
-        """
-        for fut in list(self._waiters):
-            if not fut.done():
-                try:
-                    fut.set_result(None)
-                except Exception:
-                    pass
+        self._pool.set_cap(new)
 
     async def acquire(self) -> None:
-        """等一个下载名额。
+        """等一个下载名额。"""
+        await self._pool.acquire()
 
-        **醒来之后一定要重新检查条件。** 唤醒只是「可能有位置了」
-        的信号，不是「位置归你了」——几个等待者会同时醒来抢。
-        """
-        while True:
-            if self._running < self._limit:
-                self._running += 1
-                return
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            self._waiters.append(fut)
-            try:
-                await fut
-            finally:
-                if fut in self._waiters:
-                    self._waiters.remove(fut)
     def release(self) -> None:
-        self._running = max(0, self._running - 1)
-        self._wake()
+        self._pool.release()
 
 
 async def _sleep(seconds: float) -> None:

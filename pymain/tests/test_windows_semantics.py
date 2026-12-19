@@ -115,18 +115,16 @@ def test_close_all_releases_handles(tmp_path: Path) -> None:
     # 句柄关了之后文件可以正常删掉
     from sdm.engine import work_dir
 
-    paths = [work_dir.partial_path(tmp_path / "out.bin", 0),
-             work_dir.partial_path(tmp_path / "out.bin", 1)]
-    for path in paths:
-        assert path.exists()
-        path.unlink()
-    assert not list(work_dir.work_root().glob("*.sdm.partial-*"))
+    path = work_dir.part_path(tmp_path / "out.bin")
+    assert path.exists()
+    path.unlink()
+    assert not path.exists()
 
 
 def test_cleanup_partials_survives_locked_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """分片文件被锁住时，cleanup_partials 不能抛异常。"""
+    """数据文件被锁住时，cleanup_partials 不能抛异常。"""
     assembler = FileAssembler(tmp_path / "out.bin")
     assembler.open_chunk(0, 0)
     assembler.append(b"data", 0)
@@ -134,7 +132,7 @@ def test_cleanup_partials_survives_locked_file(
     from sdm.engine import work_dir
 
     fake = _WindowsLikeUnlink(
-        work_dir.partial_path(tmp_path / "out.bin", 0), failures=999
+        work_dir.part_path(tmp_path / "out.bin"), failures=999
     )
     monkeypatch.setattr(Path, "unlink", fake.make())
 
@@ -194,19 +192,18 @@ def test_engine_cancel_cleans_partials_even_when_unlink_is_locked(
 
             from sdm.engine import work_dir
 
-            # 分片文件已经在盘上了（说明确实下载过）
-            assert list(work_dir.work_root().glob("*.sdm.partial-*")), "没产生分片，测不到删除路径"
+            # 数据文件已经在盘上了（说明确实下载过）
+            part = work_dir.part_path(tmp_path / "out.bin")
+            assert part.exists(), "没产生数据文件，测不到删除路径"
 
             # 让 unlink 前 3 次失败——模拟文件还开着
-            target = next(work_dir.work_root().glob("*.sdm.partial-*"))
-            fake = _WindowsLikeUnlink(target, failures=3)
+            fake = _WindowsLikeUnlink(part, failures=3)
             monkeypatch.setattr(Path, "unlink", fake.make())
 
             await engine.cancel(task_id)
             await asyncio.sleep(0.2)
 
-            leftovers = list(work_dir.work_root().glob("*.sdm.partial-*"))
-            assert not leftovers, f"取消后残留分片：{[p.name for p in leftovers]}"
+            assert not part.exists(), "取消后数据文件还在"
         finally:
             srv.stop()
 
@@ -244,8 +241,8 @@ def test_engine_cancel_deletes_while_unlink_always_fails(
 
             from sdm.engine import work_dir
 
-            target = next(work_dir.work_root().glob("*.sdm.partial-*"))
-            fake = _WindowsLikeUnlink(target, failures=9999)
+            part = work_dir.part_path(tmp_path / "out.bin")
+            fake = _WindowsLikeUnlink(part, failures=9999)
             monkeypatch.setattr(Path, "unlink", fake.make())
 
             # 不能抛异常

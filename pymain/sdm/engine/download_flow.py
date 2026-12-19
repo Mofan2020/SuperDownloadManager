@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import hashlib
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,7 +35,13 @@ from .errors import RETRYABLE_BY_DEFAULT, ErrorCategory, TaskError
 from .file_assembler import FileAssembler
 from .http_downloader import DownloadError, DownloadFailure, HTTPDownloader
 from .progress_channel import ChunkProgress, ProgressChannel
-from .range_planner import Chunk, ConnectionGovernor, DynamicPlanner, RangeStrategy
+from .range_planner import (
+    Chunk,
+    ConnectionGovernor,
+    DynamicPlanner,
+    InvalidSessionLayout,
+    RangeStrategy,
+)
 from .resume_state import ResumeState
 from .session_state import SessionChunk, SessionState
 from .speed_limiter import SpeedLimiter
@@ -268,12 +275,34 @@ class DownloadFlow:
         #: 「资源变了」的回退只做一次。
         self._stale_fallback = False
         self._probe: ContentProbe | None = None
+        #: 上次写进会话文件的内容（序列化后的字符串）。
+        #:
+        #: **用来节流**：内容没变就不重写那个文件。每 2 秒无条件
+        #: 重写一次几百个分片的 JSON，是实打实的 SSD 写入量。
+        #:
+        #: 初值是 None——跟任何内容都不一样，所以第一次一定写。
+        self._last_session_payload: str | None = None
 
         #: 全局连接预算分给这个任务的份额（由引擎在启动时计算并设置）。
         #: Governor 的 limit 不能超过这个值。
         self._slot_limit = self.parallelism_cap
         #: 瞬时错误（429/5xx/timeout/网络错误）触发的回退冷却截止时间。
         self._error_backoff_until = 0.0
+        #: 连续错误次数。驱动冷却时长（1s → 2s → 4s → …）。
+        self._error_streak = 0
+        #: 上一次错误发生的时刻。用来判断「服务器是不是已经恢复了」。
+        self._last_error_at = 0.0
+        #: 上一次真正减半连接数的时刻。
+        #:
+        #: **减半按时间窗口聚合。** `on_transient_error` 是每个分片的
+        #: 每次重试都调用的——32 个连接同时撞上 429 就是 32 次回调，
+        #: 不聚合的话连接数会被一路砍到 1，比限流本身还糟。
+        self._last_halved_at = 0.0
+        #: 减半的聚合窗口（秒）。窗口内的重复错误只延长冷却。
+        self._halve_window = 1.0
+        #: 冷却时长的基准值与上限（秒）。
+        self._base_backoff = 1.0
+        self._max_backoff = 30.0
         #: **全局硬池**：所有任务从这里拿连接名额。
         #:
         #: 没有它的话，份额切换的那一瞬间会超发——第一个任务独占时
@@ -335,16 +364,87 @@ class DownloadFlow:
 
         服务器在报错时继续加连接只会让它更糟，所以：
         1. 立即把连接数减半（至少保留 1）。
-        2. 进入冷却期（默认 5 秒），期间 `_ramp_connections` 不放开连接。
+        2. 进入冷却期，期间 `_ramp_connections` 不放开连接。
+
+        **冷却时长是自适应的，不是固定的 5 秒。**
+
+        固定 5 秒有个致命的问题：**它会跟服务器的故障周期对齐。**
+        服务器每 5 秒来一次 1 秒的限流时，冷却刚结束、连接刚爬回
+        峰值就又撞上下一次限流，于是又减半、又冷却——连接数长期被
+        压在低位。本项目的对照实验实测过这个场景：周期突发下
+        「减半 + 固定 5 秒」让完成时间从 11.70 秒涨到 55.14 秒
+        （4.7 倍）；关掉退避的对照组虽然 429 更多，却快得多。
+
+        现在的规则：
+        - **连续错误越多，冷却越长**（1s → 2s → 4s → 8s → 16s，
+          封顶 30 秒）。偶发错误只冷 1 秒，不拖慢整体。
+        - **冷却时长加随机抖动**（最多 25%）。所有分片同时出错时
+          冷却结束时刻错开，不会又变成一波齐发的冲击。
+        - **尊重服务器的 `Retry-After`**：服务器说了等多久就等多久
+          （下限是自适应算出来的值）。
+        - **成功一段时间后重置计数**：服务器恢复了，冷却要跟着
+          回到起点，否则一次早期故障会让整段下载都在长冷却里。
+        - **减半有门槛**：连接数已经很小时不再减半（否则 32 个连接
+          同时失败会一路减到 1）。
+
+        **区分「分片内重试」和「任务级事件」**：一个分片的重试不该
+        把整个任务的连接数砍半——那是 32 个 worker 各自的重试，
+        一起把并发打到 1，比服务器限流本身还糟。所以这里按
+        **时间窗口**聚合：窗口内的重复错误只触发一次减半。
         """
         now = time.monotonic()
-        # 立即收回一半连接
-        current = self._governor.limit
-        if current > 1:
-            self._governor.set_limit(max(1, current // 2))
-        # 冷却 5 秒，防止连续错误导致连接数震荡
-        self._error_backoff_until = now + 5.0
-        log.info(CAT_ENGINE, f"下载 {self.destination.name} 遇瞬时错误 ({err.kind.value})，连接数回退至 {self._governor.limit}，冷却 5s")
+        self._last_error_at = now
+        # **一个时间窗口内只减半一次。**
+        #
+        # 这是关键：`on_transient_error` 是**每个分片的每次重试**都
+        # 调用的。32 个连接同时撞上 429，32 次回调会把连接数
+        # 32→16→8→4→2→1 —— 比限流本身还糟。
+        #
+        # 所以减半按时间窗口聚合：窗口内的重复错误只算一次。
+        # 窗口取「上一次减半后经过的时间」，超过 1 秒才算新的一轮。
+        if now - self._last_halved_at >= self._halve_window:
+            current = self._governor.limit
+            # **减半有门槛。** 连接数已经很小时再减就直接归零了
+            # （下限是 1，但 1 条连接也等于「几乎停了」）。
+            if current > 2:
+                self._governor.set_limit(max(1, current // 2))
+            self._last_halved_at = now
+            # **连续轮次**（不是「连续回调次数」）决定冷却时长。
+            # 同一窗口里的重复错误只延长冷却、不再加长下一轮的底数，
+            # 否则一次限流风暴里 32 个回调会把冷却直接推到 30 秒。
+            self._error_streak += 1
+
+        # **连续错误越多，冷却越长。** 第一次 1 秒，之后翻倍，
+        # 封顶 30 秒。
+        backoff = min(
+            self._base_backoff * (2 ** min(self._error_streak - 1, 5)),
+            self._max_backoff,
+        )
+        # **加抖动。** 所有分片同时出错时，冷却结束时刻错开一点，
+        # 不会变成又一波齐发的冲击。抖动最多 25%。
+        backoff += random.uniform(0, backoff * 0.25)
+        # **尊重 Retry-After。** 服务器明确说了等多久，就等那么久。
+        if err.retry_after:
+            backoff = max(backoff, float(err.retry_after))
+
+        self._error_backoff_until = now + backoff
+        log.info(
+            CAT_ENGINE,
+            f"下载 {self.destination.name} 遇瞬时错误 ({err.kind.value})，"
+            f"连接数回退至 {self._governor.limit}，冷却 {backoff:.1f}s"
+            f"（连续 {self._error_streak} 次）",
+        )
+
+    def _note_progress(self) -> None:
+        """有字节进来了——记一笔「服务器是好的」。
+
+        用来重置退避计数：连续稳定一段时间之后，下一次错误应该
+        从最短的冷却开始，而不是接着上一轮的长冷却。
+        """
+        self._last_progress_at = time.monotonic()
+        if self._error_streak and self._last_progress_at - self._last_error_at > 30.0:
+            self._error_streak = 0
+            self._last_halved_at = 0.0
 
     def close_partial_handles(self) -> None:
         """关掉分片文件的句柄。
@@ -377,22 +477,22 @@ class DownloadFlow:
         self._remove_session()
 
     def _discard_session_partials(self) -> None:
-        """把会话文件里记着的分片临时文件删掉。
+        """把数据文件删掉（会话作废时调用）。
 
-        **删不掉也没关系**——从头开始的分片会把残留**截断**
-        （见 `FileAssembler.open_chunk`）。Windows 上文件被句柄占着
-        时 `unlink` 会抛 PermissionError，删是尽力而为，截断才是
+        **共享文件模型下只有一个文件**，不像旧模型那样一个分片一个
+        文件。删掉它等于「这次下载的进度全没了」，所以只在明确
+        要作废重来的时候才调。
+
+        删不掉也没关系——从头开始时 `open_part(fresh=True)` 会
+        重建它（重建时旧内容全清）。Windows 上文件被句柄占着时
+        `unlink` 会抛 PermissionError，删是尽力而为，重建才是
         兜底。
         """
-        session = SessionState.read(self.destination)
-        if session is None:
-            return
-        for chunk in session.chunks:
-            path = self._partial_path(chunk.id)
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        path = work_dir.part_path(self.destination)
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
     def _cleanup_partials(self) -> None:
         """删掉所有分片临时文件。
@@ -524,23 +624,38 @@ class DownloadFlow:
             self.server_supports_ranges = False
 
         # 2. 恢复：盘上有会话文件就按它的布局接着下
-        planner, pre_existing = await self._prepare_planner(probe, content_length, use_range)
+        planner, pre_existing, session = await self._prepare_planner(probe, content_length, use_range)
 
-        # 3. 合并 + sidecar
-        assembler = FileAssembler(self.destination)
+        # 3. 数据文件 + 分片登记
+        #
+        # **所有分片写进同一个文件**（共享文件模型）。每个分片写自己
+        # 区间里的字节，区间互不重叠，所以并发写不会错位。收尾时
+        # 只改名不复制——磁盘写入量是文件大小的 1 倍，读取量 0 倍。
+        #
+        # 续传时**不能清空**这个文件：里面已经有下好的字节。全新下载
+        # 时清空——残留的旧字节必须清掉。
+        assembler = FileAssembler(
+            self.destination,
+            part_path=work_dir.part_path(self.destination),
+            total_size=content_length,
+        )
         self._assembler = assembler
+        assembler.open_part(fresh=session is None)
         for chunk in planner.chunks():
-            # `resume=chunk.bytes_done > 0`：**从头开始的分片必须把
-            # 盘上残留的旧字节清掉**，否则它们会被当成「已经下好的
-            # 字节」——分片被跳过、下载卡死，合并出来的文件还是旧
-            # 内容。见 `FileAssembler.open_chunk`。
+            # `resume=chunk.bytes_done > 0`：续传时这个分片已经有一部分
+            # 字节下好了，接着写它的后面。全新下载时从 0 开始。
+            #
+            # **「从头开始」不再靠截断分片文件实现**——共享文件不能
+            # 截断（会毁掉邻居分片的数据）。残留的旧字节由这个区间
+            # 一定会被重新写一遍来覆盖。
             assembler.open_chunk(
                 chunk.id,
                 chunk.start,
                 resume=chunk.bytes_done > 0,
-                # 记下「这个分片应该有多长」——合并前要拿它核对
-                # 盘上的分片文件，长度不对就是坏数据。
+                # 记下「这个分片应该有多长」——收尾前拿它核对账，
+                # 长度不对就是坏数据。
                 end_offset=chunk.end,
+                resume_bytes=chunk.bytes_done,
             )
 
         if pre_existing > 0:
@@ -619,10 +734,10 @@ class DownloadFlow:
             # macOS/Linux 上也会泄露 fd（进程退出前都不释放）。
             self.close_partial_handles()
 
-        # 5. 合并
+        # 5. 收尾：校验布局 + 改名
         chunks = planner.chunks()
         try:
-            await asyncio.to_thread(assembler.finalize, [c.id for c in chunks])
+            await asyncio.to_thread(assembler.finalize, chunks)
         except Exception as err:
             raise FlowError(FlowFailure.MERGE_FAILED.value, str(err)) from err
 
@@ -661,10 +776,11 @@ class DownloadFlow:
         probe: ContentProbe,
         content_length: int,
         use_range: bool = True,
-    ) -> tuple[DynamicPlanner, int]:
+    ) -> tuple[DynamicPlanner, int, SessionState | None]:
         """决定这次是「续传」还是「从头下」，并给出分片规划。
 
-        返回 `(规划器, 盘上已有的字节数)`。
+        返回 `(规划器, 盘上已有的字节数, 会话)`。会话是 None 表示
+        「从头下」。
         """
         session = SessionState.read(self.destination) if use_range else None
 
@@ -721,11 +837,33 @@ class DownloadFlow:
                 initial_chunks=initial,
                 target_chunks=target,
             )
-            return planner, 0
+            return planner, 0, None
 
-        # 恢复布局。**字节数以盘上的文件为准**，不以会话文件为准——
-        # 文件才是真正能续传的东西，会话文件只是「这段对应哪块字节」
-        # 的索引。
+        # **会话必须跟盘上那个数据文件是一对。**
+        #
+        # 会话里记着「每个分片下了多少字节」——那些数只有对同一个
+        # 数据文件才有意义。文件被删了、被换了一个、或者根本不是
+        # 这个任务写的（换了别的下载占了这个文件名），那些数就是
+        # 错的，拿它续传会写出一个大小正常、内容全错的文件。
+        #
+        # 靠数据文件的身份（inode + 设备号）认：会话里记的身份跟
+        # 盘上现在的身份对不上，就老实重新下一遍。
+        if not self._session_matches_part(session, content_length):
+            log.notice(CAT_STORE, "会话文件与盘上的数据文件对不上，重新下载")
+            session = None
+            initial = 1 if not use_range else self.initial_connections
+            target = 1 if not use_range else (self.chunk_count or self.strategy.default_chunks)
+            planner = DynamicPlanner(
+                self.strategy,
+                content_length=content_length,
+                initial_chunks=initial,
+                target_chunks=target,
+            )
+            return planner, 0, None
+
+        # 恢复布局。**字节数以会话文件为准**——会话里记的是每个分片
+        # **已落盘**的字节数，写会话前先 fsync 过数据文件，所以它
+        # 永远小于等于盘上真实存在的字节数。
         chunks: list[Chunk] = []
         pre_existing = 0
         for session_chunk in session.chunks:
@@ -735,14 +873,8 @@ class DownloadFlow:
                 end=session_chunk.end,
                 bytes_done=0,
             )
-            partial = self._partial_path(chunk.id)
-            if partial.exists():
-                try:
-                    on_disk = partial.stat().st_size
-                except OSError:
-                    on_disk = 0
-                chunk.bytes_done = min(on_disk, chunk.size)
-                pre_existing += chunk.bytes_done
+            chunk.bytes_done = min(session_chunk.bytes_done, chunk.size)
+            pre_existing += chunk.bytes_done
             chunks.append(chunk)
 
         planner = DynamicPlanner(
@@ -751,12 +883,54 @@ class DownloadFlow:
             initial_chunks=1,
             target_chunks=max(len(chunks), self.chunk_count or self.strategy.default_chunks),
         )
-        planner.restore(chunks)
+        try:
+            planner.restore(chunks)
+        except InvalidSessionLayout as err:
+            # **会话文件里的布局不合法**（被改过 / 损坏 / 旧版本残留）。
+            # 硬用它会把分片写进错误的偏移——产出大小正常、内容全错
+            # 的文件。丢掉会话，从头重新下载。
+            log.warning(CAT_STORE, f"会话布局不合法，重新下载: {err}")
+            fresh = DynamicPlanner(
+                self.strategy,
+                content_length=content_length,
+                initial_chunks=self.initial_connections if use_range else 1,
+                target_chunks=(
+                    (self.chunk_count or self.strategy.default_chunks) if use_range else 1
+                ),
+            )
+            return fresh, 0, None
         log.notice(
             CAT_ENGINE,
             f"续传 {self.destination.name}：{len(chunks)} 个分片，已有 {pre_existing} 字节",
         )
-        return planner, pre_existing
+        return planner, pre_existing, session
+
+    def _session_matches_part(self, session: SessionState, content_length: int) -> bool:
+        """会话文件跟盘上的数据文件是不是一对。
+
+        三个条件都要满足：
+
+        1. **身份对得上**（inode + 设备号）。数据文件被删了、被换
+           一个、或者换了别的下载占了这个名字，身份就变了。
+        2. **长度对得上**。数据文件是预分配到目标长度的，长度不对
+           说明它不是这次下载留下的那个。
+        3. 会话里记了身份。旧版本（v1）的会话没有这个字段，
+           它对应的是「每个分片一个文件」的旧模型，跟现在的数据
+           文件根本不是一回事——`SESSION_VERSION` 已经把它挡掉了，
+           这里再兜一层。
+        """
+        if not session.part_identity:
+            return False
+        identity = work_dir.part_identity(self.destination)
+        if identity is None:
+            return False
+        if list(identity) != list(session.part_identity):
+            return False
+        try:
+            size = work_dir.part_path(self.destination).stat().st_size
+        except OSError:
+            return False
+        return size == content_length
 
     async def _confirm_changed_by_bytes(
         self,
@@ -779,16 +953,17 @@ class DownloadFlow:
         「没法验证」就放行。
         """
         compared = 0
+        part = work_dir.part_path(self.destination)
         for chunk in sorted(session.chunks, key=lambda c: c.start):
-            path = self._partial_path(chunk.id)
+            if chunk.bytes_done <= 0:
+                continue
             try:
-                if not path.exists():
-                    continue
-                on_disk = path.stat().st_size
-                if on_disk <= 0:
-                    continue
-                with path.open("rb") as handle:
-                    data = handle.read(min(4096, on_disk))
+                # **按偏移读共享数据文件。** 旧模型里每个分片一个
+                # 文件，读「这个分片的头部」就是读那个文件的头部；
+                # 现在所有分片共用一个文件，得按绝对偏移读。
+                with part.open("rb") as handle:
+                    handle.seek(chunk.start)
+                    data = handle.read(min(4096, chunk.bytes_done))
             except OSError:
                 continue
             if not data:
@@ -892,6 +1067,11 @@ class DownloadFlow:
                             assembler.set_chunk_length(
                                 spare.source.id, spare.split_at
                             )
+                        # **布局变了，会话必须立刻重写。** 拆分之后
+                        # 「分片 id ↔ 字节区间」的对应关系变了，续传
+                        # 靠的就是这个对应关系。写晚了（下一轮 2 秒
+                        # 定时器之前）崩掉，续传就会把字节写错位置。
+                        self._write_session(force=True)
 
                 if chunk is None:
                     split = planner.split_largest()
@@ -1030,7 +1210,9 @@ class DownloadFlow:
             # 增量上报：所有分片的增量求和 = 文件级进度。
             chunk_progress.report(delta)
             planner.update_progress(chunk.id, delta)
-            self._last_progress_at = time.monotonic()
+            # 记一笔「服务器是好的」——顺便给自适应退避的连续错误
+            # 计数复位（稳定一段时间后从头开始算）。
+            self._note_progress()
 
         result = await self.downloader.download_chunk(
             url=url,
@@ -1121,6 +1303,15 @@ class DownloadFlow:
 
         崩了、进程被杀了、机器断电——布局得在盘上，否则续传时
         不知道哪个 id 对应哪段字节，已下的字节就白下了。
+
+        **写之前先把数据文件 fsync 落盘**（`_write_session` 里做）。
+        顺序反了会出事：会话里记的字节数比盘上真实存在的多，续传时
+        会跳过一段没下到的字节——那段永远是零，文件大小正常、
+        内容全错。
+
+        **落盘频率按「有没有变化」来。** 每 2 秒无条件重写一次会话
+        文件，写的是几百个分片的 JSON——SSD 上这是实打实的写入量，
+        而下载期间布局大部分时间是不变的。所以内容没变就不写。
         """
         try:
             while True:
@@ -1131,29 +1322,68 @@ class DownloadFlow:
         except Exception:
             pass
 
-    def _write_session(self) -> None:
+    def _write_session(self, *, force: bool = False) -> None:
+        """把当前布局写进会话文件。
+
+        `force=True` 时无视「内容没变就不写」的节流——**布局变了
+        必须立刻写**：分片被拆分后 id 与区间的对应关系变了，续传时
+        靠的就是这个对应关系，对不上就会把字节写错位置。
+
+        写之前先 `flush_durable()`：把数据文件 fsync 落盘，然后才
+        记「这个分片下了多少字节」。顺序保证会话里记的数永远小于
+        等于盘上真实存在的字节数。
+        """
         planner = self._planner
         probe = self._probe
         if planner is None or probe is None:
             return
+        assembler = self._assembler
         try:
+            # **先落盘再记账。** 见上面的说明。
+            if assembler is not None:
+                assembler.flush_durable()
+            identity = work_dir.part_identity(self.destination)
+            chunks = [
+                SessionChunk(
+                    id=c.id,
+                    start=c.start,
+                    end=c.end,
+                    # 记的是**已落盘**的字节数，不是「已经写进缓冲区
+                    # 但还没 fsync」的数。后者可能比盘上真实存在的多。
+                    #
+                    # `getattr` 兜底：规划器换了实现、或者分片对象
+                    # 缺这个字段时，会话里记 0——**宁可少记**（续传
+                    # 时重下一段），不能因为一个字段缺失就让整个
+                    # 会话写不出来（那等于续传彻底失效）。
+                    bytes_done=(
+                        assembler.chunk_bytes_on_disk(c.id)
+                        if assembler is not None
+                        else int(getattr(c, "bytes_done", 0) or 0)
+                    ),
+                )
+                for c in planner.chunks()
+            ]
             state = SessionState(
                 url=self.url,
                 etag=probe.etag,
                 last_modified=probe.last_modified,
                 content_length=probe.content_length,
-                chunks=[
-                    SessionChunk(
-                        id=c.id,
-                        start=c.start,
-                        end=c.end,
-                        bytes_done=c.bytes_done,
-                    )
-                    for c in planner.chunks()
-                ],
+                chunks=chunks,
+                # 数据文件的身份。续传时拿它核对「会话和盘上那个
+                # 文件是一对」。
+                part_identity=list(identity) if identity else None,
             )
+            payload = state.payload()
+            if not force and payload == self._last_session_payload:
+                # **内容没变就不写。** 布局和进度都没动的时候重写
+                # 会话文件是纯浪费——SSD 上每一次写入都算数。
+                return
             state.write(self.destination)
+            self._last_session_payload = payload
         except Exception as err:
+            # **别静默。** 这里以前会吞掉一个 AttributeError
+            # （属性忘了初始化），表现是「会话文件一直不写」，
+            # 而症状出现在别处——续传时布局对不上，字节写错位置。
             log.warning(CAT_STORE, f"会话文件写入失败: {err}")
 
     def _remove_session(self) -> None:
@@ -1281,11 +1511,11 @@ class DownloadFlow:
         return max(0.0, now - updated)
 
     def _partial_path(self, chunk_id: int) -> Path:
-        """分片临时文件的位置。
+        """**旧模型遗留的接口**。
 
-        **在工作目录里，不在下载目录里**——用户在下载文件夹里
-        看到一堆 `.sdm.partial-N` 只会以为软件坏了。
-
-        升级前下的分片还在老位置，这里把它们搬过来。
+        现在所有分片写进同一个数据文件（`work_dir.part_path`），
+        没有「每个分片一个文件」了。这个方法返回共享的数据文件，
+        保留它是为了让读分片内容的调用方（字节比对、换链取样）
+        不用改签名——**它返回的是整个文件，不是某个分片**。
         """
-        return work_dir.adopt_legacy_partial(self.destination, chunk_id)
+        return work_dir.part_path(self.destination)

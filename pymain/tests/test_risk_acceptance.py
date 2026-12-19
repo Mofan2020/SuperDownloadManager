@@ -478,10 +478,13 @@ def test_r10_pause_keeps_partial_files(tmp_path: Path) -> None:
 
             from sdm.engine import work_dir
 
-            partials = list(work_dir.work_root().glob("*.sdm.partial-*"))
-            assert partials, "暂停后分片被删了，resume 就没法接着下了"
-            # 分片不在下载目录里。
-            assert not list(tmp_path.glob("*.sdm.partial-*")), "分片文件跑回下载目录了"
+            part = work_dir.part_path(tmp_path / "out.bin")
+            assert part.exists(), "暂停后数据文件被删了，resume 就没法接着下了"
+            # 数据文件是点开头的隐藏文件——不该有可见的 SDM 辅助文件。
+            visible = [
+                p for p in tmp_path.iterdir() if ".sdm" in p.name and not p.name.startswith(".")
+            ]
+            assert not visible, f"下载目录有可见的辅助文件：{visible}"
         finally:
             srv.stop()
 
