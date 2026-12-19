@@ -423,5 +423,25 @@ def test_compat_switches_are_passed_from_the_engine(tmp_path) -> None:
     assert engine.backoff_policy == "fixed5"
 
 
+def test_engine_snapshot_exposes_cooldown_remaining() -> None:
+    """退避冷却中，snapshot 里要带上剩余秒数（界面显示「冷却中」）。"""
+    from sdm.engine.download_engine import TaskSummary
+
+    class _Flow:
+        _error_backoff_until = time.monotonic() + 10.0
+
+    class _Live:
+        flow = _Flow()
+
+    engine = DownloadEngine()
+    engine.tasks["t1"] = TaskSummary(
+        id="t1", url="http://x/a.bin", state="downloading"
+    )
+    engine.live["t1"] = _Live()
+    snapshot = engine.snapshot()
+    assert snapshot[0].cooldown_remaining > 0
+    assert snapshot[0].to_dict()["cooldown_remaining"] > 0
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__])

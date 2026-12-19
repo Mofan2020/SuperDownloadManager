@@ -199,6 +199,7 @@
   "stateCancelled": "已取消",
   "stateCompleted": "已完成",
   "stateConnecting": "连接中",
+  "stateCooldown": "冷却中",
   "stateDownloading": "下载中",
   "stateFailed": "失败",
   "statePaused": "已暂停",

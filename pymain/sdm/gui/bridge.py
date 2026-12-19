@@ -391,6 +391,8 @@ class GuiBridge:
             # 「连接中」也要进指纹——它一变，界面上的 0 KB/s
             # 就该换成「连接中」了。不进指纹的话这一帧推不出去。
             "connecting",
+            # 退避冷却的剩余秒数——冷却开始 / 结束时界面要换徽标。
+            "cooldown_remaining",
         )
         return "|".join(str(task.get(key)) for key in volatile)
 

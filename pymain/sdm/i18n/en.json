@@ -199,6 +199,7 @@
   "stateCancelled": "Cancelled",
   "stateCompleted": "Completed",
   "stateConnecting": "Connecting",
+  "stateCooldown": "Cooling down",
   "stateDownloading": "Downloading",
   "stateFailed": "Failed",
   "statePaused": "Paused",

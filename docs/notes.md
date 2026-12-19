@@ -2576,7 +2576,15 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 新增 `tests/test_session_throttle.py`（4 条）与
   `tests/test_ssd_protection_settings.py`（6 条）。
 
-### 8. 已知未做 / 兼容性
+### 8. 界面：退避冷却可见
+
+- `TaskSummary.cooldown_remaining` 在 `snapshot()` 里从 flow 的
+  `_error_backoff_until` 算出来，`to_dict` 带出去，bridge 的推送指纹
+  也包含它（开始 / 结束冷却都会推一帧）。
+- `app.js`：下载中且 `cooldown_remaining > 0` 时，状态徽标和速度格
+  显示「冷却中」（i18n `stateCooldown`，中英都有）。
+
+### 9. 已知未做 / 兼容性
 
 - **升级后进行中的下载会从头重下**：旧分片文件不再采用（会漏在下载目录
   的隐藏文件也会被新的 `_prepare_planner` 当残留），只有带有共享数据文件

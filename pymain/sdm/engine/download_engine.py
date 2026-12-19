@@ -128,6 +128,12 @@ class TaskSummary:
     #: 「下载一直卡在 0 KB/s」就是这段。这里的 0 是**还没开始**，
     #: 不是**下了 0 字节还很快**，两者必须区分。
     connecting: bool = False
+    #: 瞬时错误退避冷却还剩多少秒（0 = 不在冷却）。
+    #:
+    #: 冷却期里连接数被压到很低、速度掉到接近 0，界面如果只说
+    #: 「下载中 0 KB/s」，用户以为卡死了。带上这个数，列表能显示
+    #: 「冷却中」。
+    cooldown_remaining: float = 0.0
     #: **这次是不是「重新开始」过的。**
     #:
     #: 服务器上的文件变了 → 旧进度作废 → 从头再下一次。这个标记
@@ -174,6 +180,7 @@ class TaskSummary:
             "on_complete": self.on_complete,
             "proxy": self.proxy,
             "connecting": self.connecting,
+            "cooldown_remaining": round(self.cooldown_remaining, 1),
             "stale_restarted": self.stale_restarted,
         }
         if with_chunks:
@@ -1752,6 +1759,16 @@ class DownloadEngine:
     # -- 查询 --------------------------------------------------------
 
     def snapshot(self) -> list[TaskSummary]:
+        # **顺手刷新退避冷却剩余秒数。** 推送循环每 0.7 秒调一次
+        # snapshot，在这里算最省事——不用另起定时器。
+        now = time.monotonic()
+        for task_id, live in self.live.items():
+            summary = self.tasks.get(task_id)
+            if summary is None or live.flow is None:
+                continue
+            until = getattr(live.flow, "_error_backoff_until", 0.0)
+            remaining = until - now
+            summary.cooldown_remaining = remaining if remaining > 0 else 0.0
         return list(self.tasks.values())
 
     def get(self, task_id: str) -> TaskSummary | None:

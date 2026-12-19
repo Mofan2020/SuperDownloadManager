@@ -214,18 +214,28 @@ const STATE_META = {
 // 现在还没开始下，不是下了 0 字节还很快。
 const CONNECTING_META = { key: "stateConnecting", cls: "badge-connecting", icon: "refresh" };
 
-// 一个任务的展示元数据。连接中优先于普通状态。
+// 「冷却中」——服务器在限流（429/5xx），退避冷却还没结束。
+// 冷却期里速度掉到接近 0，不标出来的话看着像卡死了。
+const COOLDOWN_META = { key: "stateCooldown", cls: "badge-connecting", icon: "refresh" };
+
+// 一个任务的展示元数据。连接中 > 冷却中 > 普通状态。
 function stateMetaFor(task) {
   if (task && task.connecting && task.state === "downloading") {
     return CONNECTING_META;
   }
+  if (task && task.state === "downloading" && task.cooldown_remaining > 0) {
+    return COOLDOWN_META;
+  }
   return STATE_META[task && task.state] || STATE_META.queued;
 }
 
-// 速度格显示什么。连接中显示「连接中」，别的照旧。
+// 速度格显示什么。连接中 / 冷却中显示状态文字，别的照旧。
 function speedCellText(task) {
   if (task && task.connecting && task.state === "downloading") {
     return t("stateConnecting");
+  }
+  if (task && task.state === "downloading" && task.cooldown_remaining > 0) {
+    return t("stateCooldown");
   }
   return fmtRate(task ? task.speed_bytes_per_sec : 0);
 }
@@ -828,7 +838,7 @@ function updateRow(refs, task) {
   //
   // 只看 state 是不够的——「下载中 → 连接中」的转变 state 没变，
   // 徽标却必须换（0 KB/s 那格也要换成「连接中」）。
-  const badgeKey = task.state + "|" + (task.connecting ? "1" : "0");
+  const badgeKey = task.state + "|" + (task.connecting ? "1" : "0") + "|" + (task.cooldown_remaining > 0 ? "1" : "0");
   if (refs.state !== badgeKey) {
     refs.state = badgeKey;
     refs.badge.className = "badge " + meta.cls;
