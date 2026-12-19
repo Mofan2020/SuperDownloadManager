@@ -87,6 +87,7 @@ def test_throttle_off_writes_every_time(tmp_path, monkeypatch) -> None:
     flow._write_session()
     flow._write_session()
     assert calls["n"] == 2
+    assert not dest.exists(), "写会话不该动目标文件"
 
 
 def test_throttle_on_skips_identical_writes(tmp_path, monkeypatch) -> None:
@@ -102,6 +103,7 @@ def test_throttle_on_skips_identical_writes(tmp_path, monkeypatch) -> None:
     flow._write_session()
     flow._write_session()
     assert calls["n"] == 1, "内容没变又写了一遍会话文件"
+    assert not dest.exists()
 
 
 def test_i18n_keys_exist_in_both_catalogs() -> None:
