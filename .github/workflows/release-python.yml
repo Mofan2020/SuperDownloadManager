@@ -40,6 +40,9 @@ jobs:
         working-directory: pymain
         run: python -m sdm.gui.main --self-test
 
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
       - name: Build app
         working-directory: pymain
         run: python scripts/build.py --mac

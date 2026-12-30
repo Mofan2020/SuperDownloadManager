@@ -90,6 +90,9 @@ final class AppModel: ObservableObject {
         }
         backendMessage = nil
         connected = true
+        // 打包版首次启动：让后端的 sdmd 把 CLI 软链、LaunchAgent 和原生宿主装好。
+        // 源码运行时后端会返回 not_bundle，这里静默忽略。
+        _ = try? await client.call("ensure_bundle_installed")
         await refreshAll()
         startPolling()
         startEvents()

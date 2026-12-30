@@ -2,12 +2,15 @@ import AppKit
 import SwiftUI
 
 final class SDMAppDelegate: NSObject, NSApplicationDelegate {
+    private let appleScript = AppleScriptSupport()
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        appleScript.install()
     }
 }
 

@@ -77,6 +77,7 @@ API_METHODS: frozenset[str] = frozenset(
         "get_tasks",
         "get_update_state",
         "get_userscript_info",
+        "ensure_bundle_installed",
         "get_translations",
         "install_browser_extension",
         "move_task",
@@ -162,6 +163,16 @@ class ServiceBridge(GuiBridge):
         result = super().dismiss_clipboard_candidate()
         self.hub.publish("clipboard_dismissed", {})
         return result
+
+    def ensure_bundle_installed(self) -> dict:
+        """首次运行打包版时把 CLI 软链、daemon LaunchAgent 和原生宿主装好。
+
+        源码运行或后端不在 .app 里时 `bundle_resources()` 返回 None，
+        这个方法直接报 not_bundle，不碰用户系统。
+        """
+        from ..gui.bootstrap import ensure_installed
+
+        return ensure_installed()
 
     def request_show_window(self) -> dict:
         """请前端把主窗口叫到前面来。

@@ -107,10 +107,13 @@ def bundle_resources() -> Path | None:
     if not getattr(sys, "frozen", False):
         return None
     exe = Path(sys.executable).resolve()
-    # .app/Contents/MacOS/xxx → .app/Contents/Resources
-    candidate = exe.parent.parent / "Resources"
-    if candidate.is_dir() and (candidate / "sdm-cli").is_dir():
-        return candidate
+    # 两种布局：
+    #   .app/Contents/MacOS/xxx → .app/Contents/Resources
+    #   .app/Contents/Resources/sdmd-daemon/sdmd → 上两级就是 Resources
+    # 前者是 PyInstaller 打的 .app，后者是 SwiftUI 应用里作为 helper 的 sdmd。
+    for candidate in (exe.parent.parent / "Resources", exe.parent.parent):
+        if candidate.is_dir() and (candidate / "sdm-cli").is_dir():
+            return candidate
     return None
 
 

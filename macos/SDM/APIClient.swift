@@ -83,6 +83,41 @@ final class APIClient {
         throw APIError(message: (obj["error"] as? String) ?? "后台返回错误（HTTP \(http.statusCode)）")
     }
 
+    /// 同步调用：给 AppleScript 事件处理这种必须当场回结果的场合用。
+    func callSync(_ method: String, _ args: [Any] = [], timeout: TimeInterval = 5) -> Any? {
+        let token = readToken()
+        guard !token.isEmpty else { return nil }
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/call"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = timeout
+        guard let body = try? JSONSerialization.data(withJSONObject: ["method": method, "args": args]) else {
+            return nil
+        }
+        request.httpBody = body
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        config.connectionProxyDictionary = [:]
+        config.httpShouldSetCookies = false
+        let syncSession = URLSession(configuration: config)
+        let semaphore = DispatchSemaphore(value: 0)
+        var outcome: Any?
+        let task = syncSession.dataTask(with: request) { data, _, _ in
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (obj["ok"] as? Bool) == true {
+                outcome = obj["result"] ?? NSNull()
+            }
+            semaphore.signal()
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + timeout + 1)
+        syncSession.invalidateAndCancel()
+        return outcome
+    }
+
     func dict(_ method: String, _ args: [Any] = []) async throws -> [String: Any] {
         let value = try await call(method, args)
         return (value as? [String: Any]) ?? [:]

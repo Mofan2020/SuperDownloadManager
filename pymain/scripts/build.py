@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform as _platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -361,225 +362,213 @@ def _verify_shared_runtime(app: Path, helper_runtimes: list[tuple[str, Path]]) -
     return ok
 
 
+def _verify_helper_runtime(shared_internal: Path, helper_runtimes: list[tuple[str, Path]]) -> bool:
+    """检查共享 runtime 是否覆盖每个辅助程序自己的 `_internal`。
+
+    macOS .app 里的 CLI / native host 只带可执行文件，`_internal` 是指向
+    sdmd-daemon/_internal 的相对软链。任何只在一个 helper 里出现的模块
+    或动态库，如果没被打进 sdmd 的 runtime，运行到那一步才会炸。这里在
+    打包阶段查文件清单和 base_library.zip 的模块集合。
+    """
+    ok = True
+    if not shared_internal.is_dir():
+        print(f"共享 runtime 不存在：{shared_internal}")
+        return False
+    import zipfile
+
+    for name, internal in helper_runtimes:
+        if not internal.is_dir():
+            print(f"共享 runtime 校验：{name} 没有 _internal，跳过")
+            continue
+        missing: list[str] = []
+        for dirpath, _dirnames, filenames in os.walk(internal, followlinks=False):
+            for filename in filenames:
+                rel = (Path(dirpath) / filename).relative_to(internal)
+                if not (shared_internal / rel).exists():
+                    missing.append(str(rel))
+        if missing:
+            ok = False
+            print(f"共享 runtime 缺 {len(missing)} 个文件（{name} 的 _internal）：")
+            for item in missing[:20]:
+                print(f"    {item}")
+            continue
+        helper_zip = internal / "base_library.zip"
+        shared_zip = shared_internal / "base_library.zip"
+        if helper_zip.is_file() and shared_zip.is_file():
+            with zipfile.ZipFile(helper_zip) as zf:
+                need = {item.filename for item in zf.infolist()}
+            with zipfile.ZipFile(shared_zip) as zf:
+                have = {item.filename for item in zf.infolist()}
+            lack = sorted(need - have)
+            if lack:
+                ok = False
+                print(f"共享 runtime 的 base_library.zip 缺 {len(lack)} 个模块（{name}）：")
+                for item in lack[:20]:
+                    print(f"    {item}")
+                continue
+        print(f"共享 runtime 覆盖检查通过：{name}")
+    return ok
+
+
+def _smoke_test_swift(app: Path) -> bool:
+    """打包后的 Swift 应用里 CLI 能启动、不崩。"""
+    cli = app / "Contents" / "Resources" / "sdm-cli" / "sdm"
+    if not cli.is_file():
+        print(f"  冒烟：找不到 {cli}")
+        return False
+    started = time.monotonic()
+    result = subprocess.run(
+        [str(cli), "ping"],
+        capture_output=True,
+        errors="replace",
+        text=True,
+        timeout=120,
+    )
+    elapsed = time.monotonic() - started
+    combined = result.stdout + result.stderr
+    if "Traceback" in combined:
+        print("  冒烟：sdm 启动就崩了")
+        print(combined[-1500:])
+        return False
+    if elapsed > 5.0:
+        print(f"  冒烟：sdm 启动 {elapsed:.1f}s，太慢")
+        return False
+    print(f"  冒烟：sdm 能启动并正常报错（exit {result.returncode}，{elapsed:.2f}s）")
+    daemon = app / "Contents" / "Resources" / "sdmd-daemon" / "sdmd"
+    if not daemon.is_file():
+        print(f"  冒烟：找不到 {daemon}")
+        return False
+    print(f"  冒烟：daemon helper 在位（{daemon.stat().st_size} bytes）")
+    return True
+
+
 def build_macos() -> bool:
+    """macOS：PyInstaller 打三个 Python helper，Xcode 打 SwiftUI 客户端。"""
     if sys.platform != "darwin":
         print("跳过 macOS 打包：当前不是 macOS")
         return False
     if not ensure_pyinstaller():
         return False
+    xcodegen = shutil.which("xcodegen")
+    if not xcodegen:
+        print("缺少 xcodegen（brew install xcodegen）")
+        return False
 
     version, build = read_version()
-    entry = build_entrypoint(APP_NAME, "sdm.gui.main", "main")
-    args = [
-        sys.executable, "-m", "PyInstaller",
-        *common_args(
-            APP_NAME,
-            True,
-            [*GUI_EXTRA_IMPORTS, *MACOS_GUI_EXTRA_IMPORTS],
-            True,
-            False,
-        ),
-        str(entry),
-    ]
-
     t0 = time.time()
-    if run(args) != 0:
-        print("PyInstaller 失败")
-        return False
 
-    app = DIST / "macos" / f"{APP_NAME}.app"
-    if not app.exists():
-        print(f"没找到产物：{app}")
-        return False
-
-    # 写 Info.plist：版本、bundle id、URL scheme
-    plist = app / "Contents" / "Info.plist"
-    if plist.exists():
-        # 用 plutil 而不是 PlistBuddy。
-        # PlistBuddy 的 Add 不带类型前缀时会把裸值当类型解析——
-        # `Add :CFBundleVersion 1` 报 "Unrecognized Type: 1"。
-        # plutil 的 insert/replace 类型明确，不吃这种歧义。
-        def set_str(key: str, value: str) -> None:
-            # 存在就 replace，不存在就 insert
-            probe = subprocess.run(
-                ["plutil", "-extract", key, "raw", "-o", "-", str(plist)],
-                capture_output=True,
-            )
-            action = "replace" if probe.returncode == 0 else "insert"
-            subprocess.run(
-                ["plutil", "-replace" if action == "replace" else "-insert",
-                 key, "-string", value, str(plist)],
-                capture_output=True,
-            )
-
-        set_str("CFBundleShortVersionString", version)
-        set_str("CFBundleVersion", str(build))
-        set_str("CFBundleIdentifier", BUNDLE_ID)
-        set_str("CFBundleName", "Super Download Manager")
-        # AppleScript 字典（规格 §4.3）。
-        #
-        # **必须先有这个键，Script Editor 才认这个 app 的命令。**
-        # 没有 OSAScriptingDefinition 的话，词典文件放在包里也是
-        # 死的——用户看不到「add download」这些命令。
-        sdef_name = "SuperDownloadManager.sdef"
-        if (ROOT / "sdm" / "gui" / "applescript" / sdef_name).is_file():
-            set_str("OSAScriptingDefinition", sdef_name)
-            # 规格 §4.3 点名要这个键。没有它，系统不认为这个 app
-            # 能响应 Apple Event——词典在包里也是死的。
-            set_str("NSAppleScriptEnabled", "true")
-        # 注册 URL scheme：Swift 版实现了 handleURLEvent 但从没在
-        # Info.plist 注册，导致那个入口是死的（风险项 R-13）。
-        # Python 版在这里补上。
-        subprocess.call(
-            ["/usr/libexec/PlistBuddy", "-c", "Add :CFBundleURLTypes array", str(plist)],
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.call(
-            [
-                "/usr/libexec/PlistBuddy", "-c",
-                "Add :CFBundleURLTypes:0 dict", str(plist),
-            ],
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.call(
-            [
-                "/usr/libexec/PlistBuddy", "-c",
-                "Add :CFBundleURLTypes:0:CFBundleURLName string "
-                f"{BUNDLE_ID}", str(plist),
-            ],
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.call(
-            [
-                "/usr/libexec/PlistBuddy", "-c",
-                "Add :CFBundleURLTypes:0:CFBundleURLSchemes array", str(plist),
-            ],
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.call(
-            [
-                "/usr/libexec/PlistBuddy", "-c",
-                "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string "
-                "superdownloadmanager", str(plist),
-            ],
-            stderr=subprocess.DEVNULL,
-        )
-        print(f"Info.plist 已更新：version={version} build={build} "
-              f"bundle={BUNDLE_ID} url_scheme=superdownloadmanager")
-
-    # CLI 和 daemon 也打出来。
-    #
-    # 放 Contents/Resources/ 下面，不放 Contents/MacOS/ 或
-    # Contents/Frameworks/。
-    #
-    # 原因：codesign 签 .app 时会递归 Contents/ 下的目录树，把含
-    # Mach-O 的目录当成 nested bundle 处理。onedir 的 _internal/ 里
-    # 有 python3.11/lib-dynload/*.so 这样的结构，codesign 一路递归
-    # 下去撞到非 bundle 目录，报 "bundle format unrecognized,
-    # invalid, or unsuitable"，整个签名失败。
-    #
-    # Resources/ 是 codesign 当作「资源」处理的位置，不递归、不
-    # 签里面的代码——验证能过，CLI/daemon 照常能跑。
-    #
-    # 目录名要避开 sdm / sdmd：PyInstaller 给 GUI 打的 .app 里
-    # 已经有 Resources/sdm 软链（指向 ../Resources/sdm），同名会
-    # 撞上，变成自指软链。
-    resources = app / "Contents" / "Resources"
-    # helper 各自打出来的 runtime 目录，留着做覆盖校验
-    helper_runtimes: list[tuple[str, Path]] = []
-    for name, module, func, imports, with_assets, onefile in TARGETS[1:]:
+    # 1. 三个 Python helper。sdmd 的 runtime 当共享 runtime 用，所以给它
+    #    把其他 helper 需要的隐藏导入也一起收进去。
+    for name, module, func, imports, with_assets, _onefile in TARGETS[1:]:
+        if name == "sdmd":
+            merged = [*imports, *CLI_EXTRA_IMPORTS, *GUI_EXTRA_IMPORTS, *MACOS_GUI_EXTRA_IMPORTS]
+            imports = list(dict.fromkeys(merged))
         entry = build_entrypoint(name, module, func)
         args = [
             sys.executable, "-m", "PyInstaller",
-            *common_args(name, False, imports, with_assets, onefile),
+            *common_args(name, False, imports, with_assets, False),
             str(entry),
         ]
         if run(args) != 0:
             print(f"PyInstaller 失败：{name}")
             return False
-        # 把产物挪进 .app。
-        # onedir 的产物是目录：可执行文件 + 同级 _internal/。
-        built = DIST / "macos" / name
-        dest = resources / MACOS_HELPER_DIRS.get(name, name)
-        if built.is_file():
-            dest.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(built, dest / name)
-        elif built.is_dir():
-            # **只搬可执行文件，不搬 _internal/。**
-            #
-            # onedir 的 _internal/ 是一整份 Python runtime（~40MB：
-            # Python.framework + lib-dynload/*.so + base_library.zip）。
-            # 三个辅助程序各带一份，.app 就膨胀到 162MB。
-            #
-            # GUI 那份 runtime 在 Contents/Frameworks/，里面已经有
-            # 辅助程序需要的全部文件（base_library.zip 的模块集合、
-            # lib-dynload 里的 .so、Python.framework、libssl/libcrypto）。
-            # 所以辅助程序的 _internal 换成指向 Frameworks 的相对软链，
-            # 四份程序共用一份 runtime，.app 回到 ~42MB。
-            #
-            # 必须是**相对**软链：.app 会被拷进 /Applications、塞进
-            # DMG、换机器都得继续能用。
-            exe = built / name
-            if not exe.is_file():
-                print(f"找不到 {name} 的可执行文件：{exe}")
-                return False
-            if dest.exists():
-                shutil.rmtree(dest)
-            dest.mkdir(parents=True)
-            shutil.copy2(exe, dest / name)
-            os.symlink(SHARED_RUNTIME_TARGET, dest / "_internal")
-            helper_runtimes.append((name, built / "_internal"))
-        else:
-            print(f"找不到 {name} 的产物")
-            return False
 
-    # 共享 runtime 的覆盖校验。
-    #
-    # 软链共享的前提是 GUI 的 runtime 里已经有 helper 需要的每个
-    # 文件——现在成立，但以后有人给 CLI 加了个 GUI 用不到的依赖，
-    # 软链就会在运行时才炸（ModuleNotFoundError）。这里在打包阶段
-    # 就查出来，缺文件直接让构建失败。
-    if not _verify_shared_runtime(app, helper_runtimes):
+    shared_dir = DIST / "macos" / "sdmd"
+    shared_internal = shared_dir / "_internal"
+    helper_runtimes = [
+        (name, DIST / "macos" / name / "_internal")
+        for name, *_ in TARGETS[1:]
+        if name != "sdmd"
+    ]
+    if not _verify_helper_runtime(shared_internal, helper_runtimes):
         return False
 
-    # 安装脚本放进 Resources。
-    #
-    # 不用 --add-data：PyInstaller 6 会把单个文件打成一个目录
-    # （install.sh/install.sh），脚本就没法直接执行了。
-    # 打包完直接复制最省事。
+    # 2. SwiftUI 客户端（XcodeGen + xcodebuild）。
+    macos_dir = ROOT.parent / "macos"
+    if run([xcodegen, "generate", "--quiet"], cwd=str(macos_dir)) != 0:
+        print("xcodegen 失败")
+        return False
+    derived = ROOT / "build" / "macos" / "xcodebuild"
+    if derived.exists():
+        shutil.rmtree(derived)
+    xcode = subprocess.run(
+        [
+            "xcodebuild",
+            "-project", str(macos_dir / "SDM.xcodeproj"),
+            "-scheme", "SDM",
+            "-configuration", "Release",
+            "-derivedDataPath", str(derived),
+            "build",
+            "CODE_SIGNING_ALLOWED=NO",
+        ],
+        capture_output=True,
+        errors="replace",
+        text=True,
+    )
+    if xcode.returncode != 0:
+        print("xcodebuild 失败")
+        print((xcode.stdout + xcode.stderr)[-3000:])
+        return False
+    built_app = derived / "Build" / "Products" / "Release" / f"{APP_NAME}.app"
+    if not built_app.is_dir():
+        print(f"没找到 Swift 应用产物：{built_app}")
+        return False
+    app = DIST / "macos" / f"{APP_NAME}.app"
+    if app.exists():
+        shutil.rmtree(app)
+    app.parent.mkdir(parents=True, exist_ok=True)
+    if subprocess.call(["ditto", str(built_app), str(app)]) != 0:
+        print("复制 .app 失败")
+        return False
+
+    # 3. Info.plist：版本号以 version.py 为准。
+    plist = app / "Contents" / "Info.plist"
+    data = plistlib.loads(plist.read_bytes())
+    data["CFBundleShortVersionString"] = version
+    data["CFBundleVersion"] = str(build)
+    data["CFBundleIdentifier"] = BUNDLE_ID
+    data["CFBundleName"] = "Super Download Manager"
+    data["CFBundleDisplayName"] = "Super Download Manager"
+    data["CFBundleIconFile"] = "AppIcon.icns"
+    data["OSAScriptingDefinition"] = "SuperDownloadManager.sdef"
+    data["NSAppleScriptEnabled"] = True
+    data.setdefault("NSAppTransportSecurity", {})["NSAllowsLocalNetworking"] = True
+    plist.write_bytes(plistlib.dumps(data))
+    print(f"Info.plist 已更新：version={version} build={build} bundle={BUNDLE_ID}")
+
+    # 4. Python helper 放进 Contents/Resources。
+    resources = app / "Contents" / "Resources"
+    donor_dest = resources / "sdmd-daemon"
+    if donor_dest.exists():
+        shutil.rmtree(donor_dest)
+    shutil.copytree(shared_dir, donor_dest, symlinks=True)
+
+    for name, dest_name in (("sdm", "sdm-cli"), ("sdmd-native-host", "native-host")):
+        src_built = DIST / "macos" / name
+        exe = src_built / name
+        if not exe.is_file():
+            print(f"找不到 {name} 的可执行文件：{exe}")
+            return False
+        dest = resources / dest_name
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        shutil.copy2(exe, dest / name)
+        os.symlink("../sdmd-daemon/_internal", dest / "_internal")
+    print("Python helper 已放进 Resources（共享 sdmd runtime）")
+
+    # 5. 安装脚本、AppleScript 字典、浏览器扩展（含油猴脚本）。
     for script_name in ("install.sh", "uninstall.sh"):
         src = ROOT / "scripts" / script_name
-        dest = resources / script_name
-        shutil.copy2(src, dest)
-        dest.chmod(0o755)
-    print("安装脚本已放进 Resources")
-
-    # AppleScript 字典（规格 §4.3）。
-    #
-    # 放 Contents/Resources/ 下，Info.plist 里的
-    # OSAScriptingDefinition 指向它。缺了这个词典，Script Editor
-    # 里看不到任何命令——整个 AppleScript 通道就是死的。
+        if src.is_file():
+            dest = resources / script_name
+            shutil.copy2(src, dest)
+            dest.chmod(0o755)
     sdef_src = ROOT / "sdm" / "gui" / "applescript" / "SuperDownloadManager.sdef"
     if sdef_src.is_file():
         shutil.copy2(sdef_src, resources / "SuperDownloadManager.sdef")
-        print("AppleScript 字典已放进 Resources")
     else:
         print("警告：找不到 AppleScript 字典，跳过")
-
-    # 浏览器扩展放进 Resources/extensions/。
-    #
-    # **用户得能拿到扩展文件。** 扩展在源码仓库的 Extensions/ 下，
-    # 只装应用的用户永远看不到它——而浏览器的「加载已解压的扩展
-    # 程序」要选的就是这个目录。放进 Resources/ 之后，应用的
-    # 「设置 → 浏览器接管」板块可以直接把目录在访达里打开，
-    # 用户选一下就装好了。
-    #
-    # 目录名用 extensions（小写）——Resources/ 下已经有 sdm / sdmd
-    # 这些软链了，名字别撞。
-    #
-    # `native-messaging-host/` 不是浏览器扩展（是宿主清单模板和启动
-    # 脚本模板），不复制过去——用户打开这个目录时看到四个浏览器就够，
-    # 混一个不是扩展的文件夹只会让人以为装错了。
     ext_src = ROOT.parent / "Extensions"
     if ext_src.is_dir():
         ext_dest = resources / "extensions"
@@ -595,22 +584,10 @@ def build_macos() -> bool:
     else:
         print("警告：找不到 Extensions 目录，浏览器接管没有扩展可装")
 
-    # ad-hoc 签名。
-    #
-    # 不带 --deep。--deep 会递归进 Contents/ 下的每个目录，把含
-    # Mach-O 的目录当 nested bundle 处理，一路递归下去撞上
-    # _internal/click-8.4.2.dist-info 这种非 bundle 目录，报
-    # "bundle format unrecognized, invalid, or unsuitable"。
-    #
-    # CLI/daemon 放在 Contents/Resources/ 下正是为了这个——Resources
-    # 是 codesign 当资源处理的位置，不递归，签名能过，程序照常能跑。
-    #
-    # 每一步都检查返回码：签名失败如果不报出来，产物带着坏签名
-    # 发出去，用户装上打不开。
+    # 6. ad-hoc 签名并验证。
     if not _codesign(app):
         print("签名失败")
         return False
-
     verify = subprocess.run(
         ["codesign", "--verify", "--deep", "--strict", str(app)],
         capture_output=True,
@@ -623,21 +600,12 @@ def build_macos() -> bool:
     print("签名验证通过")
 
     print(f"macOS 打包完成（{time.time() - t0:.0f}s）：{app}")
-
-    # 生成 DMG。
-    #
-    # 参考了 Swift 版的 make-dmg.sh，但直接在 build.py 里做更简单：
-    # - 不需要额外的脚本文件
-    # - build.py 一次打包完成所有产物（.app + dmg）
-    # - 输出目录和版本号与 .app 一致
-    #
-    # 输出路径：~/Downloads/Archives/SuperDownloadManager-<version>-<arch>.dmg
-    # 优先用 create-dmg（可选工具），回退到 hdiutil。
+    if not _smoke_test_swift(app):
+        return False
     if not _make_dmg(app, version, _platform.system()):
         print("DMG 生成失败")
         return False
-
-    return smoke_test(app / "Contents" / "MacOS", darwin=True, helpers=resources)
+    return True
 
 
 def build_windows() -> bool:

@@ -170,10 +170,10 @@ CLI path: `sdm relink <task_id> <new_url>`.
 ```sh
 cd pymain
 python -m pip install -r requirements.txt pyinstaller
-python scripts/build.py          # Windows .exe (macOS packaging is being migrated to the SwiftUI app)
+python scripts/build.py          # macOS .app (requires xcodegen) or Windows .exe
 ```
 
-The native macOS app is built with XcodeGen + `xcodebuild` from `macos/`.
+On macOS the script builds the SwiftUI app with XcodeGen + `xcodebuild` and bundles the Python helpers (`sdm`, `sdmd`, native host) inside `Contents/Resources`.
 
 Run tests:
 
