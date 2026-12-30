@@ -37,7 +37,7 @@ def backend(tmp_path: Path, monkeypatch):
 
 def test_bootstrap_is_idempotent(backend, monkeypatch) -> None:
     """第二次 bootstrap 不再把全部设置重推给引擎。"""
-    server, svc, _ = backend
+    _server, svc, _ = backend
 
     calls: list[str] = []
 
@@ -122,7 +122,7 @@ def test_sse_first_frame_is_snapshot(backend) -> None:
 
 
 def test_sse_client_receives_snapshot(backend) -> None:
-    server, svc, _ = backend
+    server, _svc, _ = backend
     client = APIClient(base_url=server.base_url, token=server.token)
     seen: list[tuple[str, dict]] = []
     done = threading.Event()
