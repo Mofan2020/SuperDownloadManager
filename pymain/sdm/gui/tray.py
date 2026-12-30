@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -132,6 +133,14 @@ class TrayController:
         self._tray_hwnd = 0
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
+        #: 用户/程序要不要托盘图标。装失败也保持 True，看门狗会重试。
+        self._wanted = False
+        #: pystray 菜单对象不是线程安全的；状态行刷新线程和菜单回调都会碰它。
+        self._menu_lock = threading.Lock()
+        #: Windows 11 上图标有没有被提升成任务栏常显（没提升就还在溢出区里）。
+        self._promoted = False
+        self._promote_attempts = 0
+        self._next_promote_at = 0.0
 
     # -- 状态 --------------------------------------------------------
 
@@ -141,8 +150,11 @@ class TrayController:
         return self._status_text
 
     def update_status(self, speed: float, active_count: int, limit: float = 0.0) -> str:
-        """更新状态行。返回新的文案。"""
-        self._status_text = format_status_line(speed, active_count, limit)
+        """更新状态行。返回新的文案。没变就不折腾菜单。"""
+        text = format_status_line(speed, active_count, limit)
+        if text == self._status_text:
+            return text
+        self._status_text = text
         self._refresh_menu()
         return self._status_text
 
@@ -161,20 +173,57 @@ class TrayController:
         **外部改了动态属性之后要调 `Icon.update_menu()`**——pystray 的
         文档明说了：不是所有平台都在菜单显示的那一刻才生成菜单，
         外部改了动态属性不同步的话，用户看到的还是旧值。
+
+        状态行刷新线程每 1.5 秒调一次，菜单回调也在碰同一份菜单对象；
+        串行化，别让 pystray 在自己的消息线程里同时重建菜单。
         """
         if self._icon is None:
             return
+        with self._menu_lock:
+            try:
+                self._icon.update_menu()
+            except Exception as err:
+                log.debug(CAT_GUI, f"托盘菜单刷新失败: {err}")
+
+    def _bridge_call(self, method_name: str, *args: Any, timeout: float = 3.0) -> Any:
+        """调 bridge 的一个方法；支持带超时的��口就走它。
+
+        托盘菜单的回调跑在 pystray 的消息线程上，后端卡住的话默认
+        30 秒超时会把整个托盘菜单冻住。
+        """
+        fast = getattr(self.bridge, "call_with_timeout", None)
+        if callable(fast):
+            return fast(method_name, list(args), timeout=timeout)
+        fn = getattr(self.bridge, method_name)
+        return fn(*args)
+
+    def _clipboard_checked_now(self) -> bool:
+        """菜单打开时现读剪贴板监控开关（不靠安装时的缓存）。"""
         try:
-            self._icon.update_menu()
+            settings = self._bridge_call("get_settings")
+            if isinstance(settings, dict) and "capture_clipboard" in settings:
+                self._clipboard_checked = bool(settings["capture_clipboard"])
         except Exception as err:
-            log.debug(CAT_GUI, f"托盘菜单刷新失败: {err}")
+            log.debug(CAT_GUI, f"读取剪贴板监控开关失败: {err}")
+        return self._clipboard_checked
 
     # -- 生命周期 ----------------------------------------------------
 
     def install(self) -> bool:
-        """把托盘图标装上。返回是否成功。"""
+        """把托盘图标装上。返回是否成功。
+
+        失败也把看门狗起起来：登录时任务栏可能比程序晚起来，
+        notification_area_ready() 之后看门狗会把图标补上。
+        """
         if not available():
             return False
+        self._wanted = True
+        ok = self._install_icon()
+        self._start_watchdog()
+        return ok
+
+    def _install_icon(self) -> bool:
+        """真正创建 pystray 图标。失败返回 False（不抛）。"""
         try:
             image = self._make_image()
         except Exception as err:
@@ -183,12 +232,16 @@ class TrayController:
         if image is None:
             return False
         try:
-            self._icon = pystray.Icon("sdm", image, "Super Download Manager", self._build_menu())
+            icon = pystray.Icon("sdm", image, "Super Download Manager", self._build_menu())
             # **run_detached 而不是 run。** run() 会占住当前线程不返回，
             # GUI 主线程就停在那儿了。pystray 自己起一个线程跑循环。
-            self._icon.run_detached()
+            icon.run_detached()
+            self._icon = icon
             self._tray_hwnd = _shell_tray_hwnd()
-            self._start_watchdog()
+            # Windows 11 默认把新图标折叠进溢出区；图标挂上之后把本程序
+            # 的条目改成「常显在任务栏」。Explorer 建注册表条目要一点
+            # 时间，先等 1.5 秒，没找到再隔几秒重试。
+            self._schedule_promote(1.5)
             return True
         except Exception as err:
             log.warning(CAT_GUI, f"托盘图标安装失败: {err}")
@@ -197,6 +250,7 @@ class TrayController:
 
     def remove(self) -> None:
         """把托盘图标摘掉。"""
+        self._wanted = False
         self._stop_watchdog()
         if self._icon is None:
             return
@@ -233,6 +287,44 @@ class TrayController:
         while not self._watch_stop.wait(TRAY_WATCH_INTERVAL):
             self._watch_tick()
 
+    def _schedule_promote(self, delay: float) -> None:
+        """定时把托盘图标提升到任务栏常显（Windows 11 的溢出区问题）。"""
+        if self._promoted:
+            return
+
+        def _tick() -> None:
+            if self._icon is None or self._watch_stop.is_set():
+                return
+            if self._promote_tray_icon():
+                return
+            self._promote_attempts += 1
+            next_delay = 3.0 if self._promote_attempts <= 10 else 30.0
+            self._schedule_promote(next_delay)
+
+        timer = threading.Timer(delay, _tick)
+        timer.daemon = True
+        timer.name = "sdm-tray-promote"
+        timer.start()
+
+    def _promote_tray_icon(self) -> bool:
+        """把本程序的通知区域图标设成常显。成功返回 True。"""
+        if self._promoted:
+            return True
+        now = time.monotonic()
+        if now < self._next_promote_at:
+            return False
+        from . import win32_tray
+
+        result = win32_tray.promote_notification_icon(
+            executable_path=sys.executable, tooltip="Super Download Manager"
+        )
+        if result:
+            self._promoted = True
+            log.info(CAT_GUI, "托盘图标已设为在任务栏常显")
+            return True
+        self._next_promote_at = now + 3.0
+        return False
+
     def _watch_tick(self) -> None:
         """看门狗的一拍：图标掉了就重新挂上。
 
@@ -250,7 +342,15 @@ class TrayController:
         时候瞎重挂，会让图标每 5 秒闪一次。
         """
         if self._icon is None:
+            if self._wanted:
+                from . import win32_tray
+
+                if win32_tray.notification_area_ready():
+                    self._install_icon()
             return
+
+        if not self._promoted:
+            self._promote_tray_icon()
 
         hwnd = _shell_tray_hwnd()
         if hwnd and hwnd != self._tray_hwnd:
@@ -325,7 +425,7 @@ class TrayController:
                     MenuItem(
                         spec.title,
                         self._toggle_clipboard,
-                        checked=lambda item=None: self._clipboard_checked,
+                        checked=lambda item=None: self._clipboard_checked_now(),
                     )
                 )
                 continue
@@ -364,13 +464,13 @@ class TrayController:
 
     def _pause_all(self, *_args: Any) -> None:
         try:
-            self.bridge.pause_all()
+            self._bridge_call("pause_all")
         except Exception as err:
             log.debug(CAT_GUI, f"托盘暂停全部失败: {err}")
 
     def _resume_all(self, *_args: Any) -> None:
         try:
-            self.bridge.resume_all()
+            self._bridge_call("resume_all")
         except Exception as err:
             log.debug(CAT_GUI, f"托盘继续全部失败: {err}")
 
@@ -385,11 +485,10 @@ class TrayController:
         事件：用户从托盘勾完，回头看设置页还是「关」的状态。
         """
         try:
-            new_value = not self._clipboard_checked
-            setter = getattr(self.bridge, "set_clipboard_monitor", None)
-            if callable(setter):
-                result = setter(new_value)
-                if not result.get("ok"):
+            new_value = not self._clipboard_checked_now()
+            if callable(getattr(self.bridge, "set_clipboard_monitor", None)):
+                result = self._bridge_call("set_clipboard_monitor", new_value)
+                if isinstance(result, dict) and not result.get("ok"):
                     log.debug(CAT_GUI, f"托盘切换剪贴板监控失败: {result.get('error')}")
                     return
             else:
@@ -421,7 +520,11 @@ def install(
     """
     controller = TrayController(bridge, on_show=on_show, on_quit=on_quit)
     try:
-        controller._clipboard_checked = clipboard_monitor_enabled()
+        settings = bridge.get_settings()
+        if isinstance(settings, dict) and "capture_clipboard" in settings:
+            controller._clipboard_checked = bool(settings["capture_clipboard"])
+        else:
+            controller._clipboard_checked = clipboard_monitor_enabled()
     except Exception as err:
         log.debug(CAT_GUI, f"读剪贴板监控开关失败: {err}")
     if controller.install():

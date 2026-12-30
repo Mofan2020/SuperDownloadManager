@@ -10,22 +10,22 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 from .. import paths
+from ..api.client import APIClient, APIClientError
+from ..api.launcher import ensure_backend_running
 from ..clipboard import ClipboardMonitor
 from ..console import force_utf8_stdio
 from ..engine.download_engine import DownloadEngine
 from ..i18n import I18n
-from ..ipc.dispatch_server import DispatchServer
 from ..logging_setup import CAT_GUI, get_logger
-from ..settings import SettingsStore
-from .bridge import GuiBridge
-from .ipc_host import GUIIPCServer
+from .clipboard_window import ClipboardWindowController
+from .remote_bridge import RemoteBridge
 
 log = get_logger()
 
@@ -333,7 +333,11 @@ def _install_cli_async(bridge) -> None:
         log.warning(CAT_GUI, f"后台守护没注册上: {daemon.get('reason')}")
 
     try:
-        bridge._call_js("onCliInstall", result)
+        caller = getattr(bridge, "_call_js", None)
+        if callable(caller):
+            caller("onCliInstall", result)
+        else:
+            bridge._run_js(f"onCliInstall({json.dumps(result, ensure_ascii=False)})")
     except Exception:
         pass
 
@@ -423,6 +427,15 @@ def _install_status_bar_on_main(bridge, window, on_quit=None, on_show=None) -> N
     AppHelper.callAfter(_do_install)
 
 
+def _clipboard_capture_enabled(bridge) -> bool:
+    """剪贴板监控现在开着没有。走 bridge 的设置接口，不直接读设置文件。"""
+    try:
+        settings = bridge.get_settings() or {}
+        return bool(settings.get("capture_clipboard", False))
+    except Exception:
+        return False
+
+
 def _install_status_bar(bridge, window, on_quit=None, on_show=None) -> None:
     """装 macOS 菜单栏图标。
 
@@ -491,7 +504,7 @@ def _install_status_bar(bridge, window, on_quit=None, on_show=None) -> None:
         开关状态由它每轮自己读——**这里不需要起线程**。
         """
         try:
-            current = bool(SettingsStore.shared().settings.capture_clipboard)
+            current = _clipboard_capture_enabled(bridge)
             new_value = not current
             result = bridge.set_clipboard_monitor(new_value)
             if not result.get("ok"):
@@ -523,9 +536,7 @@ def _install_status_bar(bridge, window, on_quit=None, on_show=None) -> None:
         log.info(CAT_GUI, "菜单栏图标已装上")
         # 勾选状态要跟设置对上一次，别让菜单显示成「没开」
         try:
-            controller.set_clipboard_checked(
-                bool(SettingsStore.shared().settings.capture_clipboard)
-            )
+            controller.set_clipboard_checked(_clipboard_capture_enabled(bridge))
         except Exception as err:
             log.debug(CAT_GUI, f"同步剪贴板勾选状态失败: {err}")
     else:
@@ -615,6 +626,29 @@ def resolve_second_instance(instance: object, pending_url: str) -> str:
     return "continue"
 
 
+
+def _show_backend_error(error: str) -> int:
+    """后端起不来时开一个最小的说明窗口，总比「双击没反应」强。"""
+    import html as _html
+
+    import webview
+
+    body = _html.escape(error)
+    page = (
+        "<html><body style='font-family:-apple-system,Segoe UI,Microsoft YaHei UI,sans-serif;"
+        "padding:32px;color:#1f2328;background:#fff;'>"
+        "<h2 style='margin:0 0 12px;font-size:20px;'>Super Download Manager</h2>"
+        "<p style='margin:0 0 10px;'>后台服务没有启动成功，下载功能暂时不可用。</p>"
+        f"<pre style='white-space:pre-wrap;background:#f6f8fa;border:1px solid #d0d7de;"
+        f"border-radius:6px;padding:12px;font-size:12px;'>{body}</pre>"
+        "<p style='color:#57606a;font-size:12px;'>请重新打开应用；问题持续时请查看日志文件。</p>"
+        "</body></html>"
+    )
+    webview.create_window("Super Download Manager", html=page, width=580, height=380)
+    webview.start()
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     force_utf8_stdio()
     args = parse_args(argv)
@@ -622,18 +656,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test(args.report)
 
-    # **只让一个 GUI 进程在跑。**
-    #
-    # 双击 exe 的时候，用户要的是「把开着的那一个叫到前面来」，不是
-    # 「再开一个」。开了第二个会多一个托盘图标、多一份引擎和任务表，
-    # 而且关掉一个另一个还在。
-    #
-    # 这一段必须早于窗口创建——判断完了才知道该不该开窗口。
+    # **只让一个 GUI 进程在跑。** 双击 exe 时把已开着的那个叫到前面来。
     from . import single_instance
 
-    # URL scheme 唤起时，命令行里可能带着一个下载地址
-    # （superdownloadmanager://add?url=...）。这个要先拿出来，
-    # 下面交给已经运行的实例时会用到。
+    # URL scheme 唤起时，命令行里可能带着下载地址
+    # （superdownloadmanager://add?url=...）。先剥掉 scheme 外壳。
     pending_url = ""
     try:
         from . import url_scheme
@@ -648,8 +675,6 @@ def main(argv: list[str] | None = None) -> int:
 
     instance = single_instance.SingleInstance()
     instance.acquire()
-    # 已经有一个在跑的时候，这一段的判断抽到 resolve_second_instance 里，
-    # 好让每一条分支都能单独测。
     if not instance.is_first and resolve_second_instance(instance, pending_url) == "exit":
         return 0
 
@@ -659,86 +684,24 @@ def main(argv: list[str] | None = None) -> int:
     logger = get_logger()
     logger.start(to_stderr=args.debug)
 
-    settings = SettingsStore.shared()
-    engine = DownloadEngine()
-    bridge = GuiBridge(engine)
+    # -- 后端服务（sdmd） ---------------------------------------------
+    # 前后端分离：GUI 进程只做 UI 壳（窗口、托盘、目录对话框），
+    # 引擎、设置、历史、计划任务、剪贴板监听都在后端进程里。
+    # 后端没跑就把它拉起来。
+    client = APIClient()
+    backend = ensure_backend_running(client)
+    if not backend.get("ok"):
+        log.error(CAT_GUI, f"后端服务不可用: {backend.get('error')}")
+        return _show_backend_error(str(backend.get("error") or "未知错误"))
 
-    # 通知：权限申请 + delegate + 点击回窗口。
-    #
-    # Swift 版在 AppDelegate 里做这三件事（App/SDMApp.swift:255-281），
-    # 顺序也一样：先装 delegate，再申请权限。
-    #
-    # 全部要等窗口创建出来才能完成——点击通知要把主窗口拉到
-    # 前面，没窗口就无从谈起。所以放在 window 创建之后。
-
-    # 引擎跑在自己的事件循环里——GUI 主线程被 webview 占着，
-    # 引擎不能挤在同一个循环里。
-    engine_loop = asyncio.new_event_loop()
-    engine_thread = threading.Thread(
-        target=engine_loop.run_forever,
-        name="sdm-engine",
-        daemon=True,
-    )
-    engine_thread.start()
-    # **set_loop 要放在 set_window 之后。**
-    #
-    # 引擎循环是整个下载的生命线：任务是在这个循环上 create_task 的，
-    # 循环一关任务就没了。历史上 `set_window()` 会顺手把 `_loop` 猜成
-    # 「当前线程的循环」，主线程上没循环 → 猜成 None → 把这里设好的
-    # 引擎循环抹掉了。桥接层已经改成不再碰 `_loop`，这里再把顺序摆正，
-    # 两边都不留坑。
-
-    # 扩展 dispatch 服务
-    dispatch = DispatchServer(
-        on_add=lambda url, filename, referer: bridge._run(
-            bridge.add_url(url, filename=filename)
-        )
-    )
+    bridge = RemoteBridge(client)
+    app_settings: dict = {}
     try:
-        dispatch.start()
-    except OSError as err:
-        log.warning(CAT_GUI, f"扩展 dispatch 服务启动失败（浏览器接管不可用）: {err}")
+        app_settings = client.call("get_settings") or {}
+    except APIClientError as err:
+        log.warning(CAT_GUI, f"读取设置失败，用默认窗口尺寸: {err}")
 
-    # GUI 托管的命令行端点。
-    #
-    # **跟 daemon 的端点不是一回事。** daemon 有自己的引擎，GUI 也
-    # 有自己的引擎——两个进程两份任务表。命令行加的任务进了 daemon
-    # 的话，GUI 的列表里根本看不到，用户会以为命令没生效。
-    #
-    # GUI 自己开一个端点，CLI 优先连它：任务直接进 GUI 这个引擎，
-    # 界面立刻可见。GUI 没跑的时候 CLI 退回 daemon。
-    #
-    # **绑不上不挡启动**——端口被占之类的问题只影响命令行可见性，
-    # 不影响 GUI 本身。GUIIPCServer 自己吞这个异常。
-    gui_ipc = GUIIPCServer(engine, engine_loop)
-    gui_ipc.start()
-
-    # 剪贴板监听
-    #
-    # **无条件起线程。** 「开不开」由监听线程自己每轮读设置决定
-    # （clipboard.py 的 `_capture_enabled`）。之前是「启动时设置
-    # 已经是开的才起线程」——于是用户从设置页、或 Windows 托盘把
-    # 开关打开，设置写对了但**线程压根没跑**，剪贴板监控等于没有。
-    clipboard = _start_clipboard_monitor(bridge)
-    global _clipboard_monitor
-    _clipboard_monitor = clipboard
-
-    # Windows URL Scheme：系统把链接当命令行参数传进来。
-    #
-    # **要在这里就剥掉 scheme 外壳**——传进来的是完整的
-    # `superdownloadmanager://add?url=http://...`，直接入队的话引擎
-    # 会把这一整串当成下载地址。
-    launch_target = ""
-    if args.url:
-        from . import url_scheme
-
-        launch_target = url_scheme.parse_scheme_url(args.url)
-        if not launch_target:
-            # 不是本应用的 scheme 串，但可能就是一个普通的下载链接
-            # （用户手动 `sdm.exe https://...`）。那种直接用。
-            launch_target = args.url.strip()
-        log.info(CAT_GUI, f"命令行收到下载地址: {launch_target}")
-
+    launch_target = pending_url
     assets = Path(__file__).parent / "assets"
     index = assets / "index.html"
 
@@ -746,22 +709,18 @@ def main(argv: list[str] | None = None) -> int:
         "Super Download Manager",
         url=str(index),
         js_api=bridge,
-        width=settings.settings.window_width,
-        height=settings.settings.window_height,
+        width=int(app_settings.get("window_width") or 1180),
+        height=int(app_settings.get("window_height") or 760),
         min_size=(640, 440),
         resizable=True,
-        background_color="#EEF1F6",
+        background_color="#EFF1F5",
         text_select=True,
     )
-    bridge.set_window(window)
-    # 引擎循环交给桥接层——**必须在 set_window 之后**（见上面的说明）。
-    bridge.set_loop(engine_loop)
 
-    # 「把窗口叫到前面来」的回调。第二个进程（双击 exe 来的）通过
-    # IPC 端点发 showWindow，走这里把主窗口拉到前面——它自己不开
-    # 第二个窗口，托盘里也就不会出现两个图标。
-    #
-    # **装在窗口创建之后**：回调要操作窗口，窗口还不存在时装了也没用。
+    # 剪贴板确认的独立小窗口（预创建、默认隐藏）。
+    clipboard_window = ClipboardWindowController(client, assets)
+    clipboard_window.create(webview)
+
     def _bring_window_forward() -> None:
         try:
             window.show()
@@ -769,21 +728,42 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as err:
             log.debug(CAT_GUI, f"叫出主窗口失败: {err}")
 
-    try:
-        gui_ipc.set_show_window_handler(_bring_window_forward)
-    except Exception as err:
-        log.debug(CAT_GUI, f"装上叫出窗口的回调失败: {err}")
+    quitting = False
 
-    # 启动时同步开机自启状态。
-    #
-    # Swift 对照：App/SDMApp.swift:239 调
-    # `LaunchAtLogin.syncFromStorage()`，实现见
-    # App/LaunchAtLogin.swift:69-74。
-    #
-    # **幂等**：设置里说开了、系统里实际状态不一致才动手。已一致
-    # 就不重复写 plist、不重复跑 launchctl。
-    #
-    # 失败不影响启动——开机自启是加分项。
+    def _restore_dock() -> None:
+        if not paths.is_macos():
+            return
+        from . import macos_status
+
+        try:
+            macos_status.set_dock_visible(True)
+        except Exception:
+            pass
+
+    def _request_quit() -> None:
+        nonlocal quitting
+        if quitting:
+            return
+        quitting = True
+        _remove_resident_entries()
+        try:
+            window.destroy()
+        except Exception as err:
+            log.debug(CAT_GUI, f"退出失败: {err}")
+
+    def _on_shell_event(kind: str, payload: Any) -> None:
+        if kind == "clipboard_candidate":
+            clipboard_window.show(payload if isinstance(payload, dict) else None)
+        elif kind == "clipboard_dismissed":
+            clipboard_window.hide()
+        elif kind == "show_window":
+            _bring_window_forward()
+        elif kind == "restarting":
+            _request_quit()
+
+    bridge.start_events(window, _on_shell_event)
+
+    # 启动时同步开机自启状态（幂等）。
     try:
         result = bridge.sync_open_at_login()
         if result.get("changed"):
@@ -791,59 +771,107 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as err:
         log.debug(CAT_GUI, f"同步开机自启失败: {err}")
 
-    # 通知接线（对应 Swift 版 App/SDMApp.swift 的 setupNotifications）。
-    #
-    # 三件事，顺序跟 Swift 版一致：
-    #   1. 装 delegate——前台也弹横幅（v1.0.7 曾静默吞掉），
-    #      点通知把主窗口拉到前面。
-    #   2. 申请权限——在启动时就申请，不等窗口 onAppear。
-    #
-    # 都失败了也不影响启动——通知是锦上添花。
-    def _setup_notifications() -> None:
-        from .. import notifications
+    # Windows 系统托盘（契约 §5.2）。macOS 的正式客户端是 SwiftUI 那个；
+    # 源码里跑 Python GUI 时 macOS 菜单栏在 on_loaded 里装。
+    try:
+        _install_tray(bridge, window, on_quit=_request_quit, on_show=_restore_dock)
+    except Exception as err:
+        log.debug(CAT_GUI, f"系统托盘安装跳过: {err}")
+
+    def on_loaded() -> None:
+        """页面加载完：装 CLI、菜单栏等初始化。
+
+        初始状态由页面自己的 boot() 调 `api().bootstrap()` 取，这里
+        不再推一份 `onBootstrap`——两份推的是同一份状态，重复。
+        """
+        threading.Thread(
+            target=_install_cli_async,
+            args=(bridge,),
+            name="sdm-install-cli",
+            daemon=True,
+        ).start()
+        # macOS 菜单栏图标要在主线程装（NSStatusItem 的要求）。
+        _install_status_bar_on_main(bridge, window, on_quit=_request_quit, on_show=_restore_dock)
+        _start_refresh_timers()
+        if launch_target:
+            def _add_launch_target() -> None:
+                try:
+                    bridge.add_url(launch_target)
+                except Exception as err:
+                    log.warning(CAT_GUI, f"命令行地址入队失败: {err}")
+
+            threading.Thread(target=_add_launch_target, name="sdm-launch-url", daemon=True).start()
+
+    def on_scheme_url(target: str) -> None:
+        if not target:
+            return
+        log.info(CAT_GUI, f"URL scheme 收到下载请求: {target}")
+        try:
+            bridge.add_url(target)
+        except Exception as err:
+            log.warning(CAT_GUI, f"URL scheme 入队失败: {err}")
+
+    try:
+        from . import url_scheme
+
+        url_scheme.install(on_scheme_url)
+    except Exception as err:
+        log.debug(CAT_GUI, f"URL scheme 注册跳过: {err}")
+
+    try:
+        from .applescript import applescript_handler
+
+        applescript_handler.install(bridge)
+    except Exception as err:
+        log.debug(CAT_GUI, f"AppleScript 注册跳过: {err}")
+
+    # -- 关窗不退出 + Dock 图标 ------------------------------------
+    def on_closing() -> bool | None:
+        if quitting:
+            _shutdown()
+            return None
+        try:
+            window.hide()
+        except Exception as err:
+            log.debug(CAT_GUI, f"隐藏窗口失败: {err}")
+        _schedule_dock_hide()
+        return False
+
+    def _window_visible() -> bool:
+        if not paths.is_macos():
+            return False
+        from . import macos_status
 
         try:
-            if notifications.install_delegate():
-                log.info(CAT_GUI, "通知 delegate 已装上")
-            else:
-                log.info(CAT_GUI, "当前环境无 bundle identity，通知走系统兜底通道")
-        except Exception as err:
-            log.debug(CAT_GUI, f"通知 delegate 安装失败: {err}")
+            return macos_status.has_visible_key_window()
+        except Exception:
+            return False
 
-        try:
-            notifications.request_permission()
-        except Exception as err:
-            log.debug(CAT_GUI, f"通知权限申请失败: {err}")
+    def _schedule_dock_hide() -> None:
+        if not paths.is_macos():
+            return
+        if not app_settings.get("hide_dock_when_window_closed"):
+            return
 
-        # 点通知 → 把主窗口拉到前面。
-        #
-        # Swift 版是 NSApp.activate + makeKeyAndOrderFront。
-        # pywebview 的 show() 内部就是这两步（platforms/cocoa.py:
-        # makeKeyAndOrderFront_ + activateIgnoringOtherApps_），
-        # 所以直接用 show()。
-        def bring_main_window_forward() -> None:
-            try:
-                window.show()
-                window.restore()
-            except Exception as err:
-                log.debug(CAT_GUI, f"通知点击后唤起主窗口失败: {err}")
+        def _hide() -> None:
+            if _window_visible():
+                return
+            from . import macos_status
 
-        notifications.set_click_handler(bring_main_window_forward)
+            macos_status.set_dock_visible(False)
 
-    _setup_notifications()
+        from . import macos_status
 
-    # -- 状态行 / Dock 进度 的周期刷新 -------------------------------
-    #
-    # **状态行 1.5 秒一次、Dock 进度 1 秒一次**（契约 §5.1）。不是
-    # 每帧——每帧刷会把菜单栏点得一顿一顿的。
-    #
-    # 两个刷新都走 `bridge.get_status_summary()`——它直接读引擎的
-    # 任务快照字段，不给每个任务建字典。跟 GUI 看到的是同一份
-    # 任务状态，菜单栏上的数字不会跟主窗口对不上；而 1 秒一次、
-    # 几百个任务时也不会白烧 CPU（规格 §6.4）。
+        timer = threading.Timer(macos_status.DOCK_HIDE_GRACE_SECONDS, _hide)
+        timer.daemon = True
+        timer.start()
+
+    def _shutdown() -> None:
+        _remove_resident_entries()
+        bridge.stop_events()
+        clipboard_window.hide()
 
     def _refresh_status_line() -> None:
-        """刷新菜单栏状态行 / 托盘状态行。"""
         try:
             summary = bridge.get_status_summary()
             speed = float(summary.get("speed") or 0.0)
@@ -857,15 +885,8 @@ def main(argv: list[str] | None = None) -> int:
             log.debug(CAT_GUI, f"状态行刷新失败: {err}")
 
     def _refresh_dock_progress() -> None:
-        """刷新 Dock 图标上的总体下载进度。
-
-        **没有活跃任务时 fraction 是 0**，`set_dock_progress(0)` 会把
-        Dock 图标恢复成默认的样子（契约 §4.4）。
-
-        用 `get_status_summary()` 而不是 `get_tasks()`——后者会给
-        每个任务建一个字典，1 秒一次、任务表有几百条时是白烧 CPU
-        （规格 §6.4 要求空闲时 CPU 接近 0）。
-        """
+        if not paths.is_macos():
+            return
         from . import macos_status
 
         if not macos_status.available():
@@ -877,12 +898,6 @@ def main(argv: list[str] | None = None) -> int:
             log.debug(CAT_GUI, f"Dock 进度刷新失败: {err}")
 
     def _start_refresh_timers() -> None:
-        """起两个周期刷新。
-
-        **AppKit 的改动要放主线程**——NSMenuItem 改标题、NSDockTile
-        画图都不是线程安全的，所以回调体用
-        `macos_status.run_on_main_thread()` 包一层。
-        """
         from . import macos_status
 
         def _schedule(interval: float, func, name: str) -> None:
@@ -893,8 +908,6 @@ def main(argv: list[str] | None = None) -> int:
                     macos_status.run_on_main_thread(func)
                 except Exception as err:
                     log.debug(CAT_GUI, f"{name} 刷新失败: {err}")
-                # **跑完再排下一个**，不是 while + sleep：
-                # sleep 的写法在回调卡住时整个周期就乱掉了。
                 timer = threading.Timer(interval, _tick)
                 timer.daemon = True
                 timer.name = name
@@ -916,238 +929,9 @@ def main(argv: list[str] | None = None) -> int:
             "sdm-dock-refresh",
         )
 
-    def on_loaded() -> None:
-        """页面加载完：把初始状态推给前端。"""
-        state = bridge.bootstrap()
-        # **走 bridge 的 `_run_js`**：`evaluate_js` 会往 pywebview 的
-        # `_callbacks` 里塞一条永不回收的记录（见 bridge._run_js 的
-        # 注释）。这里虽然只跑一次，但同一个坑没必要踩。
-        bridge._run_js(f"onBootstrap({json.dumps(state, ensure_ascii=False)})")
-        # 首次启动把 CLI 装进 PATH、注册 daemon。放后台线程里做——
-        # launchctl 那几步要读写系统目录，不能挡着窗口起不来。
-        threading.Thread(
-            target=_install_cli_async,
-            args=(bridge,),
-            name="sdm-install-cli",
-            daemon=True,
-        ).start()
-        # 菜单栏图标必须在主线程装（NSStatusItem 的要求）。
-        #
-        # **on_loaded 跑在后台线程**——pywebview 的
-        # webview/util.py:234 是在新建的 Thread 里调
-        # `events.loaded.set()`，所以这里不是主线程。
-        # NSStatusItem 建在后台线程上，菜单栏里根本不会出现图标。
-        #
-        # AppHelper.callAfter 是 pywebview 自己用的那套（window.show()
-        # / hide() 都靠它），它会把函数排到主线程执行。
-        _install_status_bar_on_main(bridge, window, on_quit=_request_quit, on_show=_restore_dock)
-        # 状态行 / Dock 进度的周期刷新。
-        _start_refresh_timers()
-        # Windows URL Scheme 唤起时带进来的地址，在这里入队。
-        #
-        # **必须等页面加载完**：前端还没 bootstrap 完就插一条任务，
-        # 任务会出现在列表里但用户看不到它的行刷新。
-        if launch_target:
-            try:
-                bridge._run(bridge.add_url(launch_target))
-            except Exception as err:
-                log.warning(CAT_GUI, f"命令行地址入队失败: {err}")
-
-    def on_scheme_url(target: str) -> None:
-        """系统送来一个 `superdownloadmanager://` URL。
-
-        目标地址已经剥掉 scheme 外壳了（`url_scheme.parse_scheme_url`
-        干的）。这里直接入队下载。
-
-        Swift 版这块是死的——它实现了 handleURLEvent 但没在
-        Info.plist 注册 scheme，系统不会送 URL 过来（台账 R-13）。
-        Python 版注册了（build.py 写 CFBundleURLTypes），
-        接收靠 NSAppleEventManager。
-        """
-        if not target:
-            return
-        log.info(CAT_GUI, f"URL scheme 收到下载请求: {target}")
-        try:
-            bridge._run(bridge.add_url(target))
-        except Exception as err:
-            log.warning(CAT_GUI, f"URL scheme 入队失败: {err}")
-
-    # 注册 URL scheme 接收器。
-    #
-    # 非 macOS 返回 False（Windows 那边靠注册表 + 启动参数，
-    # 不走 Apple Event）。注册失败也不影响启动。
-    try:
-        from . import url_scheme
-
-        url_scheme.install(on_scheme_url)
-    except Exception as err:
-        log.debug(CAT_GUI, f"URL scheme 注册跳过: {err}")
-
-    # 注册 AppleScript 命令（契约 §5.3）。
-    #
-    # **跟 URL scheme 挨着装**——两个都是 Apple Event 入口。
-    #
-    # 命令走的是**同一个 bridge**，不绕过引擎状态机：
-    # bridge.add_url / pause_all / resume_all 内部才会排队、限速、
-    # 走并发上限。
-    try:
-        from .applescript import applescript_handler
-
-        applescript_handler.install(bridge)
-    except Exception as err:
-        log.debug(CAT_GUI, f"AppleScript 注册跳过: {err}")
-
-    # -- 关窗不退出 + Dock 图标 ------------------------------------
-    #
-    # Swift 对照：App/SDMApp.swift:283-289 的
-    # `applicationShouldTerminateAfterLastWindowClosed` 返回 false，
-    # 关窗后应用继续在菜单栏活着。
-    #
-    # pywebview 这边靠 closing handler **返回 False** 取消关闭。
-    # 源码依据（不是猜的）：
-    #   webview/window.py:163  → Event(self, True)，should_lock=True
-    #   webview/event.py:53-63 → should_lock 时 handler 同步执行，
-    #                            返回值收进 return_values，
-    #                            set() 返回 `len(false_values) != 0`
-    #   webview/platforms/cocoa.py:1315-1317
-    #                          → should_cancel 为真就返回
-    #                            Foundation.NO（取消关闭）
-    #
-    # 注意 handler 的返回值必须是 `False` 本身——返回 None 不算取消。
-    quitting = False
-
-    def on_closing() -> bool | None:
-        """关窗时拦住，让应用继续在菜单栏活着。
-
-        返回 False = 取消这次关闭。
-        """
-        if quitting:
-            # 正在退出（菜单栏的「退出」）：不拦。
-            _shutdown()
-            return None
-
-        try:
-            window.hide()
-        except Exception as err:
-            log.debug(CAT_GUI, f"隐藏窗口失败: {err}")
-
-        # 关窗后按设置隐藏 Dock 图标。
-        _schedule_dock_hide()
-        # 返回 False = 取消关闭，应用继续活着。
-        return False
-
-    def _shutdown() -> None:
-        """真正退出前的清理。"""
-        # **常驻入口要显式摘掉。** 菜单栏图标 / 托盘图标不摘的话，
-        # 它们是跟着进程一起消失的——Dock 上还会闪一下半透明的残影。
-        _remove_resident_entries()
-        clipboard.stop()
-        dispatch.stop()
-        gui_ipc.stop()
-        try:
-            engine_loop.call_soon_threadsafe(engine_loop.stop)
-        except RuntimeError:
-            pass
-
-    def _schedule_dock_hide() -> None:
-        """关窗后延迟切 Dock 策略。
-
-        Swift 对照：App/SDMApp.swift:444-541 —— **0.15 秒宽限**，
-        避免 cmd-W 再点托盘时 Dock 图标闪一下。
-
-        延迟期间如果窗口又变可见了（用户很快点了托盘），就不切。
-        """
-        if not settings.settings.hide_dock_when_window_closed:
-            return
-
-        def _hide() -> None:
-            # 宽限期里窗口回来了 → 不切。
-            if _window_visible():
-                return
-            from . import macos_status
-
-            macos_status.set_dock_visible(False)
-
-        from . import macos_status
-
-        timer = threading.Timer(macos_status.DOCK_HIDE_GRACE_SECONDS, _hide)
-        timer.daemon = True
-        timer.start()
-
-    def _window_visible() -> bool:
-        """窗口现在可见吗（用来判断宽限期里有没有被唤回来）。"""
-        from . import macos_status
-
-        try:
-            return macos_status.has_visible_key_window()
-        except Exception:
-            return False
-
-    def _restore_dock() -> None:
-        """窗口回到前台时把 Dock 图标恢复。
-
-        Swift 对照：App/SDMApp.swift 的 updateDockVisibility
-        ——任一窗口变 key 立刻切回 .regular。
-        """
-        from . import macos_status
-
-        macos_status.set_dock_visible(True)
-
-    # 菜单栏的「退出」要先置标志位，否则会被 closing 拦下来。
-    def _request_quit() -> None:
-        # **nonlocal，不是 global。**
-        # quitting 定义在 main() 里，是 main() 的局部变量。写 global
-        # 的话 Python 会去找模块级的 quitting——找不到就新建一个，
-        # main() 里那个永远还是 False。结果：菜单栏点「退出」→
-        # destroy() → closing 触发 → on_closing 看到 quitting 还是
-        # False → 返回 False 取消关闭 → 程序退不出去，卡死。
-        nonlocal quitting
-        quitting = True
-        # **显式摘掉常驻入口。** 契约 §5.1：「退出」必须显式调用
-        # StatusBarController.remove() 把图标摘掉。不摘的话图标不是
-        # 被拿掉，而是跟着进程一起消失——Dock 上还会闪一下残影。
-        _remove_resident_entries()
-        try:
-            window.destroy()
-        except Exception as err:
-            log.debug(CAT_GUI, f"退出失败: {err}")
-
-    # Windows 系统托盘（契约 §5.2）。
-    #
-    # **macOS 上是空操作**——那边有菜单栏。托盘菜单跟菜单栏共用同一份
-    # 规格（macos_status.MENU_SPEC），所以两边行为一致。
-    #
-    # **装在 `_request_quit` / `_restore_dock` 之后**：这两个是要传进去
-    # 的回调，得先有定义（不然这里就是 NameError）。
-    try:
-        _install_tray(bridge, window, on_quit=_request_quit, on_show=_restore_dock)
-    except Exception as err:
-        log.debug(CAT_GUI, f"系统托盘安装跳过: {err}")
-
-    # 自动更新装好之后由更新线程调 `bridge.on_quit` 退出进程。
-    # **macOS 上销毁窗口必须回到主线程**（更新在后台线程里跑），
-    # 所以套一层 macos_status 的调度器。
-    def _quit_from_update_thread() -> None:
-        if paths.is_macos():
-            try:
-                from . import macos_status
-
-                macos_status.run_on_main_thread(_request_quit)
-                return
-            except Exception as err:
-                log.debug(CAT_GUI, f"主线程调度失败，直接退出: {err}")
-        _request_quit()
-
-    bridge.on_quit = _quit_from_update_thread
-
     window.events.loaded += on_loaded
     window.events.closing += on_closing
 
-    # 窗口被唤回时恢复 Dock 图标。
-    #
-    # pywebview 没有「窗口变 key」事件，shown / restored 是最接近的
-    # 信号（窗口显示或从最小化恢复）。菜单栏的「打开主窗口」走
-    # window.show() + restore()，也会触发 restored。
     def _on_shown() -> None:
         _restore_dock()
 
@@ -1160,15 +944,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         _remove_resident_entries()
-        clipboard.stop()
-        dispatch.stop()
-        gui_ipc.stop()
-        try:
-            engine_loop.call_soon_threadsafe(engine_loop.stop)
-        except RuntimeError:
-            pass
-        # **锁要还回去。** 不还的话下次双击会被挡住，而锁里的进程
-        # 号很快会被别的进程复用，判定就乱了（见 single_instance）。
+        bridge.stop_events()
+        clipboard_window.hide()
         try:
             instance.release()
         except Exception as err:

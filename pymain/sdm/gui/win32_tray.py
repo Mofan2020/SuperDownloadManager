@@ -28,13 +28,15 @@ Windows 11 又把新装的图标默认塞进折叠区（overflow chevron），�
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from ctypes import wintypes
-from typing import ClassVar
+from typing import Any, ClassVar
 
 __all__ = [
     "notification_area_ready",
     "notify_icon_present",
+    "promote_notification_icon",
     "shell_tray_hwnd",
 ]
 
@@ -173,3 +175,97 @@ def notify_icon_present(hwnd: int, uid: int = 0) -> bool | None:
         return get_rect(ctypes.byref(ident), ctypes.byref(rect)) == 0
     except (OSError, AttributeError, ValueError):
         return None
+
+
+#: Windows 11 记录每个托盘图标设置（含是否固定在任务栏显示）的注册表键。
+_NOTIFY_ICON_SETTINGS_KEY = r"Control Panel\NotifyIconSettings"
+
+
+def _query_value(key: Any, name: str) -> Any:
+    import winreg
+
+    try:
+        value, _ = winreg.QueryValueEx(key, name)
+        return value
+    except OSError:
+        return None
+
+
+def promote_notification_icon(
+    executable_path: str = "", tooltip: str = "Super Download Manager"
+) -> bool | None:
+    """把本程序的图标从 Windows 11 的溢出折叠区提升到任务栏常显。
+
+    Windows 11 把新注册的托盘图标默认塞进「显示隐藏的图标」浮层里。
+    用户看不到图标，报告上就是「用一会儿托盘自己没了」——其实图标
+    一直在，只是被折叠了。控制开关是注册表
+    ``HKCU\\Control Panel\\NotifyIconSettings\\<子键>\\IsPromoted``
+    （DWORD，1 = 常显在任务栏）。
+
+    返回值：``True`` 已设为常显（或已经开着），``None`` 还没找到对应
+    条目（图标刚挂上，Explorer 还没建键，下一拍再试），``False`` 写失败，
+    非 Windows 平台也是 ``None``。
+
+    只写 HKCU，不需要管理员权限，也不用起子进程。
+    """
+    if not is_supported():
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+
+    target = os.path.normcase(os.path.abspath(executable_path)) if executable_path else ""
+    try:
+        root = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _NOTIFY_ICON_SETTINGS_KEY, 0, winreg.KEY_READ
+        )
+    except OSError:
+        return None
+
+    matched = False
+    try:
+        index = 0
+        while True:
+            try:
+                subkey_name = winreg.EnumKey(root, index)
+            except OSError:
+                break
+            index += 1
+            try:
+                subkey = winreg.OpenKey(
+                    root, subkey_name, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+                )
+            except OSError:
+                continue
+            try:
+                exe_path = _query_value(subkey, "ExecutablePath")
+                initial_tooltip = _query_value(subkey, "InitialTooltip")
+                exe_match = bool(
+                    target and exe_path and os.path.normcase(str(exe_path)) == target
+                )
+                tooltip_match = bool(initial_tooltip and initial_tooltip == tooltip)
+                if not (exe_match or tooltip_match):
+                    continue
+                matched = True
+                if _query_value(subkey, "IsPromoted") != 1:
+                    try:
+                        winreg.SetValueEx(subkey, "IsPromoted", 0, winreg.REG_DWORD, 1)
+                    except OSError:
+                        return False
+            except OSError:
+                continue
+            finally:
+                try:
+                    subkey.Close()
+                except Exception:
+                    pass
+    finally:
+        try:
+            root.Close()
+        except Exception:
+            pass
+
+    if not matched:
+        return None
+    return True

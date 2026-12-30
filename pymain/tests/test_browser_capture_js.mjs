@@ -129,6 +129,17 @@ const strings = {
   browserCaptureSafariSteps: "Safari 安装步骤：设置 → 高级 → 开发者模式。",
   browserCaptureTemporaryNote: "临时扩展 24 小时后失效。",
   browserCaptureReloadHint: "扩展更新后要点「重新加载」。",
+  userscriptTitle: "油猴脚本",
+  userscriptHint: "装进油猴管理器即可接管下载。",
+  userscriptLoading: "正在读取油猴脚本…",
+  userscriptUnavailable: "找不到油猴脚本文件。",
+  userscriptCopy: "复制脚本",
+  userscriptSave: "保存脚本文件…",
+  userscriptCopied: "脚本已复制。",
+  userscriptCopyFailed: "复制失败。",
+  userscriptSaved: "脚本已保存：",
+  userscriptSaveFailed: "保存失败",
+  userscriptTokenNote: "脚本里已填入配对令牌。",
 };
 
 const documentStub = {
@@ -169,6 +180,7 @@ const source = [
   extractFunction("icon"),
   extractFunction("clear"),
   extractFunction("renderBrowserCaptureSection"),
+  extractFunction("buildUserscriptBlock"),
   extractFunction("refreshBrowserCapture"),
 ].join("\n\n");
 vm.runInContext(source, context);

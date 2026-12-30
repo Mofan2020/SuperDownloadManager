@@ -21,7 +21,9 @@ IDM 的开源替代品。多线程下载器，支持 macOS 与 Windows。
 - 浏览器接管走 **Native Messaging**，Cookie、UA、Referer 一起带过来
   （Chrome / Edge / Firefox 完整接管；Safari 嗅探+派单）
 - 任务队列：同时活跃任务数有上限，可置顶置底
-- 命令行 `sdm`，每个命令返回 JSON
+- 命令行 `sdm`，默认输出可读表格，`--json` 或管道里输出 JSON
+- 后端服务（`sdmd`）通过本机 HTTP API 提供全部能力，macOS 原生 SwiftUI 客户端与 Windows pywebview 客户端都只是界面
+- 油猴脚本（Tampermonkey / Violentmonkey）捕获下载，不用安装未签名扩展
 - 后台常驻，开机自启
 - 链接过期可续传（保留已下载分段）
 - 液态玻璃界面，窗口自由缩放不裁切，浅色 / 深色主题
@@ -31,7 +33,7 @@ IDM 的开源替代品。多线程下载器，支持 macOS 与 Windows。
 
 ## 系统要求
 
-- macOS 12+ / Windows 22H2+
+- macOS 15+（原生 SwiftUI 客户端）/ Windows 22H2+
 - 从源码运行需要 Python 3.11+
 
 ## 安装
@@ -84,7 +86,7 @@ sdm config speed <bytes/sec> | config threads <count>
 sdm ping
 ```
 
-每个命令返回一行 JSON。
+终端里默认输出可读表格；加 `--json`（或把输出接进管道）得到给脚本用的 JSON。任务 ID 可以只写唯一前缀。
 
 ## 浏览器扩展
 
@@ -97,6 +99,7 @@ sdm ping
 - **Chrome / Edge**：从 `Extensions/Chrome/` 或 `Extensions/Edge/` 加载未打包扩展；接管下载，页面的 Cookie 一起带过来
 - **Firefox**：临时加载 `Extensions/Firefox/manifest.json`；接管下载
 - **Safari**：手动允许未签名扩展；只做嗅探+派单（Apple 限制 Safari 不能拦截下载）
+- **油猴脚本**：在 Tampermonkey / Violentmonkey 里安装 `Extensions/userscript/sdm-capture.user.js`。设置页「浏览器接管」里复制或保存的脚本已带配对 token；支持链接悬停按钮、点击接管和附件响应嗅探
 
 ## AppleScript（macOS）
 

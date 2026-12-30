@@ -24,6 +24,20 @@ def force_utf8_stdio() -> None:
     `errors="replace"` 是兜底：万一某个字符真的编不了（比如在
     只支持 GBK 的老控制台里），输出问号也比整个程序崩掉强。
     """
+    # Windows 上光改 Python 流的编码不够：控制台自己的输出代码页还是
+    # 936/GBK 时，终端按 GBK 解释 UTF-8 字节，中文直接变乱码。把
+    # 控制台输出代码页一起切到 UTF-8（65001）。失败就算了——流那层的
+    # errors="replace" 保证它顶多是显示个问号，不会崩。
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:

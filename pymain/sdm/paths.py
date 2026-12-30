@@ -135,6 +135,28 @@ def schedules_path() -> Path:
     return config_dir() / "schedules.json"
 
 
+def api_token_path() -> Path:
+    """后端 HTTP API 的配对 token 文件。权限 0600，只给当前用户读。"""
+    return config_dir() / "api.token"
+
+
+def api_port() -> int:
+    """后端 HTTP API 的端口。环境变量 ``SDM_API_PORT`` 优先（测试/多实例用）。"""
+    override = os.environ.get("SDM_API_PORT")
+    if override:
+        try:
+            return int(override)
+        except ValueError:
+            pass
+    from .version import API_PORT
+
+    return API_PORT
+
+
+def api_base_url() -> str:
+    return f"http://127.0.0.1:{api_port()}"
+
+
 def download_dir() -> Path:
     """下载目录。
 

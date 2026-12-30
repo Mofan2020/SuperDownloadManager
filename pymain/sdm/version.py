@@ -2,8 +2,8 @@
 
 APP_NAME = "SuperDownloadManager"
 APP_DISPLAY_NAME = "Super Download Manager"
-__version__ = "2.4.0"
-BUILD_NUMBER = 16
+__version__ = "2.5.0"
+BUILD_NUMBER = 17
 
 BUNDLE_ID = "com.skyc8266.superdownloadmanager"
 AUTHOR = "Skyc8266"
@@ -25,3 +25,8 @@ SOCKET_PORT_WINDOWS = 7956
 GUI_CLI_PORT_WINDOWS = 7957
 # 兼容旧常量名
 DISPATCH_PORT = 7955
+
+# 后端服务（sdmd）对外暴露的 HTTP API 端口。GUI 客户端（macOS SwiftUI /
+# Windows pywebview）与 CLI 都走这里，不再各自带一份引擎。
+API_PORT = 7958
+

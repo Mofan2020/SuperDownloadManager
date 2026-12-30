@@ -141,8 +141,40 @@
 
   // -- 3. 悬停按钮 --------------------------------------------------
 
+  const DOWNLOAD_URL_RE =
+    /\.(zip|dmg|pkg|iso|exe|msi|apk|deb|rpm|pdf|docx?|xlsx?|pptx?|epub|torrent|mp4|mkv|webm|mov|avi|mp3|flac|wav|ogg|m4a|rar|7z|tar|gz|tgz|bz2|xz)$/i;
+
   let btn = null;
   let currentTarget = null;
+  let hideTimer = 0;
+
+  function resolveSniffTarget(node) {
+    if (!node || !node.closest) return null;
+    const media = node.closest("video,audio");
+    if (media) {
+      const src = media.src || (media.querySelector && media.querySelector("source")?.src) || "";
+      return /^https?:/i.test(src) ? media : null;
+    }
+    const anchor = node.closest("a[href]");
+    if (!anchor) return null;
+    const href = anchor.href || "";
+    if (!/^https?:/i.test(href)) return null;
+    if (anchor.hasAttribute && anchor.hasAttribute("download")) return anchor;
+    try {
+      if (DOWNLOAD_URL_RE.test(new URL(href).pathname)) return anchor;
+    } catch (err) {
+      /* 非法 URL 不算可下载 */
+    }
+    return null;
+  }
+
+  function targetUrl(el) {
+    if (!el) return "";
+    if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {
+      return el.src || (el.querySelector && el.querySelector("source")?.src) || "";
+    }
+    return el.href || "";
+  }
 
   function ensureButton() {
     if (btn) return btn;
@@ -162,12 +194,15 @@
       "user-select: none",
       "display: none",
       "pointer-events: auto",
+      "white-space: nowrap",
     ].join(";");
+    btn.addEventListener("mouseenter", () => clearTimeout(hideTimer));
+    btn.addEventListener("mouseleave", () => scheduleHide(160));
     btn.addEventListener("click", async (event) => {
       event.preventDefault();
       event.stopPropagation();
       if (!currentTarget) return;
-      const url = currentTarget.src || currentTarget.href || "";
+      const url = targetUrl(currentTarget);
       if (!url) return;
       try {
         const res = await api.runtime.sendMessage({
@@ -179,48 +214,72 @@
           btn.textContent = "✓ 已发送";
           setTimeout(() => {
             btn.style.display = "none";
+            btn.textContent = "↓ SDM";
           }, 700);
         } else {
           btn.textContent = "✗ 失败";
           setTimeout(() => {
             btn.style.display = "none";
+            btn.textContent = "↓ SDM";
           }, 1500);
         }
       } catch (err) {
         btn.textContent = "✗ 失败";
       }
     });
-    document.body.appendChild(btn);
+    // 挂到 <html> 上而不是 <body>：很多站点的 body 带 transform/filter，
+    // 会把 position: fixed 变成相对 body 定位，按钮就跑到别处去了。
+    (document.documentElement || document.body).appendChild(btn);
     return btn;
   }
 
-  function sniffable(el) {
-    if (!el) return false;
-    if (
-      el.tagName === "A" &&
-      el.href &&
-      /\.(zip|dmg|pkg|iso|exe|pdf|mp4|mkv|mp3|flac|rar|7z|tar|gz)$/i.test(el.href)
-    ) {
-      return true;
+  function hideButton() {
+    currentTarget = null;
+    if (btn) {
+      btn.style.display = "none";
+      btn.textContent = "↓ SDM";
     }
-    if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {
-      const src = el.src || (el.querySelector && el.querySelector("source")?.src);
-      return Boolean(src);
+  }
+
+  function scheduleHide(delay) {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (currentTarget) hideButton();
+    }, delay);
+  }
+
+  function positionButton(target) {
+    const el = ensureButton();
+    const rect = target.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      hideButton();
+      return;
     }
-    return false;
+    el.style.display = "block";
+    el.style.visibility = "hidden";
+    const br = el.getBoundingClientRect();
+    const margin = 6;
+    // 默认贴在链接右边；右边放不下就放到链接左边，再不行贴视口右边。
+    let left = rect.right + margin;
+    if (left + br.width > window.innerWidth - 4) {
+      left = rect.left - br.width - margin;
+    }
+    if (left < 4) left = Math.max(4, window.innerWidth - br.width - 4);
+    let top = rect.top + Math.max(0, (rect.height - br.height) / 2);
+    top = Math.min(Math.max(4, top), window.innerHeight - br.height - 4);
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    el.style.visibility = "visible";
   }
 
   document.addEventListener(
     "mouseover",
     (event) => {
-      const target = event.target;
-      if (!sniffable(target)) return;
+      const target = resolveSniffTarget(event.target);
+      if (!target) return;
       currentTarget = target;
-      const rect = target.getBoundingClientRect();
-      const button = ensureButton();
-      button.style.left = `${rect.right + 6}px`;
-      button.style.top = `${rect.top + 2}px`;
-      button.style.display = "block";
+      clearTimeout(hideTimer);
+      positionButton(target);
     },
     true
   );
@@ -228,11 +287,26 @@
   document.addEventListener(
     "mouseout",
     (event) => {
-      if (currentTarget === event.target) {
-        currentTarget = null;
-        if (btn) btn.style.display = "none";
+      if (!currentTarget) return;
+      const to = event.relatedTarget;
+      if (to && (currentTarget === to || (currentTarget.contains && currentTarget.contains(to)))) {
+        return;
       }
+      if (btn && (to === btn || (btn.contains && btn.contains(to)))) return;
+      scheduleHide(240);
     },
     true
   );
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (currentTarget && btn && btn.style.display !== "none") positionButton(currentTarget);
+    },
+    true
+  );
+
+  window.addEventListener("resize", () => {
+    if (currentTarget && btn && btn.style.display !== "none") positionButton(currentTarget);
+  });
 })();

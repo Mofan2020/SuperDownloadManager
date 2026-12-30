@@ -259,32 +259,35 @@ class SingleInstance:
     def ask_running_to_show(self) -> bool:
         """请已经在跑的那个 GUI 把窗口叫到前面来。
 
-        走 GUI 自己的 IPC 端点（Windows 上是 127.0.0.1:7957）。
+        前后端分离之后 GUI 不再托管自己的引擎端点；这条请求走后端
+        API 的 `request_show_window`——后端广播 `show_window` 事件，
+        连着的 GUI 收到后把主窗口拉到前面。
+
         叫醒了就返回 True，这个进程该退出。
 
-        **端点连不上不等于主人死了**——端点起失败也是连不上。所以
+        **端点连不上不等于主人死了**——后端还没起来也是连不上。所以
         叫完之后还要看锁：主人确实不在了才接管，主人还在（但叫不醒）
         就强制接管，否则程序会彻底打不开。
         """
         try:
-            from ..ipc.client import ClientError, IPCClient
-            from ..ipc.protocol import METHOD_SHOW_WINDOW
-            from ..version import GUI_CLI_PORT_WINDOWS
+            from ..api.client import APIClient, APIClientError
         except Exception as exc:
             log.debug("叫不到已经运行的实例: %s", exc)
             return False
 
         try:
-            client = IPCClient(port=GUI_CLI_PORT_WINDOWS, timeout=_SHOW_TIMEOUT)
-            reply = client.send({"id": "show", "method": METHOD_SHOW_WINDOW})
-        except (ClientError, OSError, ValueError) as exc:
+            client = APIClient(timeout=_SHOW_TIMEOUT)
+            reply = client.call("request_show_window")
+        except APIClientError as exc:
             log.info("已经运行的实例没有应答: %s", exc)
             return False
         except Exception as exc:
             log.info("叫已经运行的实例时出错: %s", exc)
             return False
 
-        return bool(reply.get("ok"))
+        if isinstance(reply, dict):
+            return bool(reply.get("shown"))
+        return bool(reply)
 
     def hand_over_url(self, url: str) -> bool:
         """把一个下载地址交给已经在跑的那个 GUI。
@@ -302,23 +305,19 @@ class SingleInstance:
         if not url:
             return True
         try:
-            from ..ipc.client import ClientError, IPCClient
-            from ..ipc.protocol import METHOD_ADD
-            from ..version import GUI_CLI_PORT_WINDOWS
+            from ..api.client import APIClient, APIClientError
         except Exception as exc:
             log.warning("把下载地址交给已运行的实例失败: %s", exc)
             return False
 
         try:
-            client = IPCClient(port=GUI_CLI_PORT_WINDOWS, timeout=_SHOW_TIMEOUT)
-            reply = client.send(
-                {"id": "handover", "method": METHOD_ADD, "params": {"url": url}}
-            )
-        except (ClientError, OSError, ValueError) as exc:
+            client = APIClient(timeout=_SHOW_TIMEOUT)
+            reply = client.call("add_url", [url])
+        except APIClientError as exc:
             log.warning("把下载地址交给已运行的实例失败: %s", exc)
             return False
         except Exception as exc:
             log.warning("把下载地址交给已运行的实例时出错: %s", exc)
             return False
 
-        return bool(reply.get("ok"))
+        return bool(isinstance(reply, dict) and reply.get("ok"))

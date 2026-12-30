@@ -1,0 +1,406 @@
+/* Windows 平台皮肤：简洁、专业的扁平风格。
+ *
+ * macOS 上仍是 style.css 的液态玻璃（Apple Liquid Glass）。
+ * Windows 的 pywebview 窗口加载时 index.html 会给 <html> 加上
+ * `platform-windows` 类，这里的所有规则都限定在那个类下面，
+ * 不会影响 macOS 的液态玻璃。
+ *
+ * 原则：
+ *   · 不用渐变（--env-bg 是纯色，所有 gradient 元素改纯色）；
+ *   · 不用 backdrop-filter（整棵子树关掉）；
+ *   · 表面用实色 + 1px 边框区分层次，阴影收敛到最小；
+ *   · 圆角从 9~21px 收到 4~8px，接近 Windows 11 Fluent 的克制感。
+ */
+
+html.platform-windows {
+  color-scheme: light;
+
+  --env-bg: #f3f4f6;
+  --surface: #ffffff;
+  --surface-2: #f7f8fa;
+  --surface-sidebar: #f0f2f5;
+  --hover-bg: #eaeef3;
+
+  --glass-thin: #ffffff;
+  --glass: #ffffff;
+  --glass-thick: #ffffff;
+  --glass-blur: 0px;
+  --glass-sat: 100%;
+
+  --edge-outer: transparent;
+  --edge-inner: transparent;
+  --edge-line: #dcdfe4;
+  --edge-line-strong: #bcc2cb;
+
+  --text-primary: #1b1f24;
+  --text-secondary: #4b5563;
+  --text-tertiary: #6b7280;
+  --text-disabled: #a1a7b0;
+  --text-on-accent: #ffffff;
+
+  --accent: #0f6cbd;
+  --accent-hover: #115ea3;
+  --accent-soft: #e5f0fa;
+  --accent-softer: #f2f7fc;
+  --focus-ring: rgba(15, 108, 189, 0.32);
+
+  --danger: #c42b1c;
+  --danger-soft: #fde7e9;
+  --warning: #9d5d00;
+  --warning-strong: #bc4c00;
+  --warning-soft: #fff4ce;
+  --success: #0f7b0f;
+  --success-soft: #dff6dd;
+  --neutral: #5e6a79;
+  --neutral-soft: #eef1f5;
+
+  --input-bg: #ffffff;
+  --track-bg: #e5e7eb;
+
+  --sheen: transparent;
+  --cat-bg: #f5f7fa;
+  --table-head: #f5f6f8;
+  --modal-fallback: #ffffff;
+  --ctx-fallback: #ffffff;
+
+  --shadow-1: none;
+  --shadow-2: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-3: 0 4px 12px rgba(16, 24, 40, 0.10);
+  --shadow-pop: 0 12px 32px rgba(16, 24, 40, 0.18);
+
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 5px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
+  --radius-2xl: 8px;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+               "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+}
+
+html.platform-windows[data-theme="dark"] {
+  color-scheme: dark;
+  --env-bg: #1b1d21;
+  --surface: #25272c;
+  --surface-2: #2b2e34;
+  --surface-sidebar: #202226;
+  --hover-bg: #33373f;
+
+  --glass-thin: #25272c;
+  --glass: #25272c;
+  --glass-thick: #25272c;
+
+  --edge-line: #3a3d44;
+  --edge-line-strong: #50545d;
+
+  --text-primary: #f0f2f5;
+  --text-secondary: #bcc2cb;
+  --text-tertiary: #8f96a1;
+  --text-disabled: #5f6670;
+
+  --accent: #4ca6e8;
+  --accent-hover: #6db8ee;
+  --accent-soft: rgba(76, 166, 232, 0.16);
+  --accent-softer: rgba(76, 166, 232, 0.08);
+  --focus-ring: rgba(76, 166, 232, 0.36);
+
+  --danger: #f1707b;
+  --danger-soft: rgba(241, 112, 123, 0.16);
+  --warning: #e0a84a;
+  --warning-strong: #f0b95e;
+  --warning-soft: rgba(224, 168, 74, 0.16);
+  --success: #5cc463;
+  --success-soft: rgba(92, 196, 99, 0.16);
+  --neutral: #9aa3af;
+  --neutral-soft: rgba(154, 163, 175, 0.14);
+
+  --input-bg: #1f2125;
+  --track-bg: #3a3d44;
+  --cat-bg: #2c2f35;
+  --table-head: #2b2e34;
+  --modal-fallback: #25272c;
+  --ctx-fallback: #25272c;
+}
+
+@media (prefers-color-scheme: dark) {
+  html.platform-windows:not([data-theme="light"]):not([data-theme="dark"]) {
+    color-scheme: dark;
+    --env-bg: #1b1d21;
+    --surface: #25272c;
+    --surface-2: #2b2e34;
+    --surface-sidebar: #202226;
+    --hover-bg: #33373f;
+    --glass-thin: #25272c;
+    --glass: #25272c;
+    --glass-thick: #25272c;
+    --edge-line: #3a3d44;
+    --edge-line-strong: #50545d;
+    --text-primary: #f0f2f5;
+    --text-secondary: #bcc2cb;
+    --text-tertiary: #8f96a1;
+    --text-disabled: #5f6670;
+    --accent: #4ca6e8;
+    --accent-hover: #6db8ee;
+    --accent-soft: rgba(76, 166, 232, 0.16);
+    --accent-softer: rgba(76, 166, 232, 0.08);
+    --focus-ring: rgba(76, 166, 232, 0.36);
+    --danger: #f1707b;
+    --danger-soft: rgba(241, 112, 123, 0.16);
+    --warning: #e0a84a;
+    --warning-strong: #f0b95e;
+    --warning-soft: rgba(224, 168, 74, 0.16);
+    --success: #5cc463;
+    --success-soft: rgba(92, 196, 99, 0.16);
+    --neutral: #9aa3af;
+    --neutral-soft: rgba(154, 163, 175, 0.14);
+    --input-bg: #1f2125;
+    --track-bg: #3a3d44;
+    --cat-bg: #2c2f35;
+    --table-head: #2b2e34;
+    --modal-fallback: #25272c;
+    --ctx-fallback: #25272c;
+  }
+}
+
+/* —— 去掉所有模糊与渐变 —— */
+
+html.platform-windows *,
+html.platform-windows *::before,
+html.platform-windows *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.platform-windows body {
+  background: var(--env-bg);
+  background-image: none;
+}
+
+html.platform-windows .sidebar::before { display: none; }
+
+html.platform-windows .brand-mark,
+html.platform-windows .btn-primary,
+html.platform-windows .btn-primary:hover {
+  background-image: none;
+}
+
+/* —— 面板 / 表面 —— */
+
+html.platform-windows .sidebar {
+  background: var(--surface-sidebar);
+  box-shadow: none;
+  border-right: 1px solid var(--edge-line);
+}
+
+html.platform-windows .toolbar {
+  background: var(--surface);
+  box-shadow: none;
+  border-bottom: 1px solid var(--edge-line);
+}
+
+html.platform-windows .status-bar {
+  background: var(--surface-2);
+  box-shadow: none;
+  border-top: 1px solid var(--edge-line);
+}
+
+html.platform-windows .detail {
+  background: var(--surface);
+  box-shadow: none;
+  border-left: 1px solid var(--edge-line);
+}
+
+html.platform-windows .detail-head {
+  border-bottom: 1px solid var(--edge-line);
+}
+
+html.platform-windows .card {
+  background: var(--surface);
+  box-shadow: none;
+  border: 1px solid var(--edge-line);
+  border-radius: var(--radius-lg);
+}
+
+html.platform-windows .glass-blur,
+html.platform-windows .glass-fake {
+  background: var(--surface);
+  box-shadow: none;
+}
+
+/* —— 按钮 —— */
+
+html.platform-windows .brand-mark {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: none;
+  border-radius: var(--radius-md);
+}
+
+html.platform-windows .btn {
+  background: var(--surface);
+  box-shadow: none;
+  border: 1px solid var(--edge-line);
+  border-radius: var(--radius-md);
+  transition: background 0.1s ease, border-color 0.1s ease;
+}
+
+html.platform-windows .btn:hover {
+  background: var(--hover-bg);
+  border-color: var(--edge-line-strong);
+  box-shadow: none;
+}
+
+html.platform-windows .btn:active { transform: none; }
+
+html.platform-windows .btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
+  box-shadow: none;
+}
+
+html.platform-windows .btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+html.platform-windows .btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+html.platform-windows .btn-ghost:hover {
+  background: var(--hover-bg);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+html.platform-windows .btn-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  box-shadow: none;
+}
+
+html.platform-windows .btn-danger { color: var(--danger); }
+
+html.platform-windows .nav-item { border-radius: var(--radius-md); }
+html.platform-windows .nav-item:hover { background: var(--hover-bg); }
+html.platform-windows .nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+/* —— 列表行 —— */
+
+html.platform-windows .row {
+  background: var(--surface);
+  box-shadow: none;
+  border: 1px solid var(--edge-line);
+  border-radius: var(--radius-lg);
+}
+
+html.platform-windows .row:hover { border-color: var(--edge-line-strong); }
+
+html.platform-windows .row.selected {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--accent-softer);
+  box-shadow: none;
+}
+
+html.platform-windows .row-cat,
+html.platform-windows .dash-stat-icon,
+html.platform-windows .empty-icon {
+  box-shadow: none;
+}
+
+html.platform-windows .sort-header .sh:hover { background: var(--hover-bg); }
+html.platform-windows .sort-header .sh { border-radius: var(--radius-xs); }
+
+/* —— 输入控件 —— */
+
+html.platform-windows .input,
+html.platform-windows .select,
+html.platform-windows .textarea {
+  background: var(--input-bg);
+  box-shadow: none;
+  border: 1px solid var(--edge-line);
+  border-radius: var(--radius-sm);
+}
+
+html.platform-windows .input:focus,
+html.platform-windows .select:focus,
+html.platform-windows .textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  outline: none;
+}
+
+html.platform-windows .switch-track {
+  box-shadow: none;
+  border: 1px solid var(--edge-line);
+}
+
+html.platform-windows .switch input:checked ~ .switch-track {
+  border-color: var(--accent);
+  box-shadow: none;
+}
+
+html.platform-windows .switch-thumb { box-shadow: none; }
+
+/* —— 浮层：弹窗、右键菜单、Toast、列选择器 —— */
+
+html.platform-windows .modal-backdrop {
+  background: rgba(0, 0, 0, 0.32);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html.platform-windows .modal {
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  border: 1px solid var(--edge-line);
+  border-radius: var(--radius-xl);
+}
+
+html.platform-windows .ctxmenu,
+html.platform-windows .col-picker,
+html.platform-windows .toast {
+  background: var(--surface);
+  box-shadow: var(--shadow-3);
+  border: 1px solid var(--edge-line);
+}
+
+html.platform-windows .toast { border-radius: var(--radius-lg); }
+
+html.platform-windows .banner {
+  background: var(--warning-soft);
+  box-shadow: none;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  border-radius: var(--radius-md);
+}
+
+html.platform-windows .progress-fill,
+html.platform-windows .progress-fill.done,
+html.platform-windows .progress-track {
+  box-shadow: none;
+}
+
+html.platform-windows .dash-quick,
+html.platform-windows .dash-kpi,
+html.platform-windows .dash-stat {
+  box-shadow: none;
+}
+
+html.platform-windows .dash-stat-clickable:hover,
+html.platform-windows .dash-bar-clickable:hover,
+html.platform-windows .dash-item-clickable:hover {
+  background: var(--hover-bg);
+  transform: none;
+}
+
+html.platform-windows .sidebar-foot { background: transparent; }
+html.platform-windows ::-webkit-scrollbar-thumb { border-radius: 4px; }

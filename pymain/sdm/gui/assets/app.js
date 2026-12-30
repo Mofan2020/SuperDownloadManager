@@ -58,6 +58,8 @@ const State = {
   // 浏览器接管的现状（配对 token、扩展目录、各浏览器装没装）。
   // null = 还没问过后端。
   browserCapture: null,
+  // 油猴脚本信息（get_userscript_info 的返回值）。null = 还没问过后端。
+  userscript: null,
   // 仪表盘统计（后端 get_dashboard_stats() 的返回值）。
   // null = 还没取到 / 取不到——界面显示「暂无数据」。
   dashboard: null,
@@ -2287,6 +2289,46 @@ function renderSiteRulesSection() {
   ]);
 }
 
+
+function buildUserscriptBlock() {
+  const info = State.userscript;
+  const wrap = el("div", { class: "field", style: "margin-top:18px" });
+  wrap.appendChild(el("label", { class: "field-label", text: t("userscriptTitle") }));
+  wrap.appendChild(el("div", { class: "field-hint", text: t("userscriptHint") }));
+  if (!info) {
+    wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("userscriptLoading") }));
+    return wrap;
+  }
+  if (!info.available) {
+    wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("userscriptUnavailable") }));
+    return wrap;
+  }
+  const copyBtn = el("button", {
+    class: "btn btn-sm", type: "button",
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(info.script || "");
+        toast(t("userscriptCopied"));
+      } catch (err) {
+        toast(t("userscriptCopyFailed"), "err");
+      }
+    },
+  }, [icon("copy"), el("span", { text: t("userscriptCopy") })]);
+  const saveBtn = el("button", {
+    class: "btn btn-sm", type: "button",
+    onclick: async () => {
+      const picked = await api()?.choose_directory();
+      if (!picked || !picked.path) return;
+      const res = await api()?.save_userscript(picked.path);
+      if (res && res.ok) toast(t("userscriptSaved") + " " + res.path);
+      else toast((res && res.error) || t("userscriptSaveFailed"), "err");
+    },
+  }, [icon("download"), el("span", { text: t("userscriptSave") })]);
+  wrap.appendChild(el("div", { class: "field-row", style: "margin-top:8px" }, [copyBtn, saveBtn]));
+  wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("userscriptTokenNote") }));
+  return wrap;
+}
+
 function renderBrowserCaptureSection() {
   const info = State.browserCapture;
   const card = el("div", { class: "card" });
@@ -2349,6 +2391,9 @@ function renderBrowserCaptureSection() {
     el("div", { class: "field-row" }, [tokenInput, copyBtn, resetBtn]),
     el("div", { class: "field-hint", text: t("browserCaptureTokenHint") }),
   ]));
+
+  // -- 油猴脚本（不用装扩展的接管方式） ------------------------------
+  card.appendChild(buildUserscriptBlock());
 
   // -- 每个浏览器一行 ------------------------------------------------
   const browsers = Array.isArray(info.browsers) ? info.browsers : [];
@@ -3188,7 +3233,7 @@ function setView(view) {
   if (view === "schedule") refreshSchedules();
   // 浏览器接管的状态要扫扩展目录、查 pluginkit，不便宜——
   // 只在切到设置页时拉一次，别每次 render 都去问后端。
-  if (view === "settings") refreshBrowserCapture();
+  if (view === "settings") { refreshBrowserCapture(); refreshUserscript(); }
   render();
 }
 
@@ -3287,6 +3332,14 @@ async function refreshBrowserCapture() {
   }
 }
 
+async function refreshUserscript() {
+  const res = await api()?.get_userscript_info?.();
+  if (res) {
+    State.userscript = res;
+    if (State.view === "settings") render();
+  }
+}
+
 // ============ 后端推送 ============
 
 // Python → JS 的**唯一**入口（契约 §3.2）。
@@ -3331,6 +3384,10 @@ function handleSdmEvent(kind, payload) {
       received: true,
     };
     renderStatusBar();
+    return;
+  }
+  if (kind === "schedule_fired") {
+    refreshTasks();
     return;
   }
   if (kind === "notice") {
@@ -3394,106 +3451,10 @@ function onBootstrap(state) {
   if (rules) { rules.then((r) => { State.siteRules = r || []; render(); }); }
 }
 
+// 剪贴板确认已改为独立小窗口（clipboard.html，由 GUI 壳层打开）。
+// 主窗口不再弹任何剪贴板对话框。
 function onClipboardCandidate(candidate) {
-  State.clipboardCandidate = candidate;
-  openClipboardDialog(candidate);
-}
-
-function openClipboardDialog(candidate) {
-  const catSel = el("select", { class: "select" },
-    Object.keys(CATEGORY_META).map((c) => el("option", { value: c, text: categoryLabel(c), selected: c === candidate.category })));
-  const dirInput = el("input", { class: "input", value: "" });
-  const threadInput = el("input", { class: "input", type: "number", min: "1", max: "128", value: String(candidate.default_threads || 32) });
-
-  // 用户手动改过目录就别再自动覆盖了。
-  //
-  // Swift 对照：App/MainWindow/ClipboardConfirmView.swift 的
-  // useCustomDir 标志——用户手动选过目录，分类切换时就不再动它。
-  let useCustomDir = false;
-
-  // 分类切换时同步默认目录。
-  const syncDefaultDir = async () => {
-    if (useCustomDir) return;
-    const r = await api()?.get_default_dir(catSel.value);
-    dirInput.value = r?.path || "";
-  };
-
-  catSel.addEventListener("change", syncDefaultDir);
-  // 手动改目录 → 标记为自定义
-  dirInput.addEventListener("input", () => { useCustomDir = true; });
-
-  // kill switch：勾上就关掉剪贴板监听。
-  //
-  // Swift 对照：ClipboardConfirmView.swift:136-141 绑的是
-  // store.clipboardCapture。开关立即生效——下一轮轮询就停。
-  //
-  // **默认不勾**——勾上才表示「我不想再监听了」。现在已经关掉的
-  // 情况下弹窗根本不会出现（监听器停了就不会有候选）。
-  const disableToggle = el("input", { type: "checkbox" });
-
-  const submit = async (skip) => {
-    if (!skip) {
-      // 目录不能是空的。空的话后端会按 URL 猜分类，跟用户选的
-      // 分类可能对不上——那就落错目录了。
-      let dir = dirInput.value.trim();
-      if (!dir) {
-        const r = await api()?.get_default_dir(catSel.value);
-        dir = r?.path || "";
-      }
-      await api()?.add_url(candidate.url, null, catSel.value, dir || null, parseInt(threadInput.value, 10) || null);
-    } else {
-      // 「跳过」只是关掉弹窗，**不永久禁用剪贴板监听**。
-      // Swift 版也是这个语义（ClipboardConfirmView 的 skip 按钮）。
-      await api()?.dismiss_clipboard_candidate();
-    }
-    // kill switch 勾上了才改设置
-    if (disableToggle.checked && State.settings.capture_clipboard !== false) {
-      await saveSettings({ capture_clipboard: false });
-      State.settings.capture_clipboard = false;
-    }
-    closeModal();
-    await refreshTasks();
-  };
-
-  // 初始目录：按当前分类算
-  syncDefaultDir();
-
-  openModal("clipboardSheetTitle", [
-    el("div", { class: "form" }, [
-      el("div", { class: "field-hint mono", style: "overflow-wrap:anywhere", text: candidate.url }),
-      el("div", { class: "field" }, [
-        el("label", { class: "field-label", text: t("clipboardCategory") }), catSel,
-      ]),
-      el("div", { class: "field" }, [
-        el("label", { class: "field-label", text: t("clipboardSavePath") }),
-        el("div", { class: "field-row" }, [
-          dirInput,
-          el("button", {
-            class: "btn",
-            onclick: async () => { const r = await api()?.choose_directory(); if (r?.path) dirInput.value = r.path; },
-          }, [icon("folder"), el("span", { text: t("clipboardChoose") })]),
-        ]),
-      ]),
-      el("div", { class: "field" }, [
-        el("label", { class: "field-label", text: t("clipboardMaxThreads") }),
-        threadInput,
-        el("div", { class: "field-hint", text: t("clipboardMaxThreadsHint") }),
-      ]),
-      // kill switch：停止监听剪贴板。
-      //
-      // Swift 对照：ClipboardConfirmView.swift:136-141——弹窗里
-      // 有个复选框，勾上就关掉剪贴板捕获。
-      el("div", { class: "field" }, [
-        el("label", { class: "check-row" }, [
-          disableToggle,
-          el("span", { text: t("clipboardDisableToggle") }),
-        ]),
-      ]),
-    ]),
-  ], [
-    el("button", { class: "btn", onclick: () => submit(true) }, [el("span", { text: t("clipboardSkip") })]),
-    el("button", { class: "btn btn-primary", onclick: () => submit(false) }, [el("span", { text: t("clipboardDownload") })]),
-  ]);
+  State.clipboardCandidate = candidate || null;
 }
 
 function onScheduleFired() { refreshTasks(); }

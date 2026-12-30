@@ -241,42 +241,41 @@ def test_garbage_lock_is_not_read_as_an_owner(lock_file: Path) -> None:
 
 
 def test_ask_running_to_show_sends_show_window(lock_file: Path, monkeypatch) -> None:
-    """第二个进程走 IPC 请第一个把窗口叫到前面来。"""
-    sent: list[dict] = []
+    """第二个进程走 API 请第一个把窗口叫到前面来。"""
+    called: list[tuple[str, list | None]] = []
 
     class _FakeClient:
-        def __init__(self, port: int, timeout: float) -> None:
-            self.port = port
-            self.timeout = timeout
+        def __init__(self, *args, **kwargs) -> None:
+            pass
 
-        def send(self, payload: dict) -> dict:
-            sent.append(payload)
-            return {"ok": True, "result": {"shown": True}}
+        def call(self, method: str, args=None, kwargs=None) -> dict:
+            called.append((method, args))
+            return {"ok": True, "shown": True}
 
-    monkeypatch.setattr("sdm.ipc.client.IPCClient", _FakeClient)
+    monkeypatch.setattr("sdm.api.client.APIClient", _FakeClient)
 
     mine = SingleInstance(lock_file)
     assert mine.ask_running_to_show() is True
-    assert sent and sent[0]["method"] == "showWindow"
+    assert called and called[0][0] == "request_show_window"
 
 
 def test_ask_running_to_show_is_false_when_the_reply_is_not_ok(
     lock_file: Path, monkeypatch
 ) -> None:
-    """对端回了 ok=False，就算没叫醒。
+    """前端回 shown=False，就算没叫醒。
 
     「发出去了」和「叫醒了」是两回事。第二个进程据此决定自己是退出
     还是接管锁——把「没叫醒」当成「叫醒了」，程序就会静悄悄地什么都不做。
     """
 
     class _FakeClient:
-        def __init__(self, port: int, timeout: float) -> None:
+        def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def send(self, payload: dict) -> dict:
-            return {"ok": False, "error": "window is gone"}
+        def call(self, method: str, args=None, kwargs=None) -> dict:
+            return {"ok": True, "shown": False}
 
-    monkeypatch.setattr("sdm.ipc.client.IPCClient", _FakeClient)
+    monkeypatch.setattr("sdm.api.client.APIClient", _FakeClient)
 
     mine = SingleInstance(lock_file)
     assert mine.ask_running_to_show() is False
@@ -286,55 +285,55 @@ def test_ask_running_to_show_fails_when_nobody_answers(
     lock_file: Path, monkeypatch
 ) -> None:
     class _FakeClient:
-        def __init__(self, port: int, timeout: float) -> None:
+        def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def send(self, payload: dict) -> dict:
+        def call(self, method: str, args=None, kwargs=None) -> dict:
             raise OSError("连接不上")
 
-    monkeypatch.setattr("sdm.ipc.client.IPCClient", _FakeClient)
+    monkeypatch.setattr("sdm.api.client.APIClient", _FakeClient)
 
     mine = SingleInstance(lock_file)
     assert mine.ask_running_to_show() is False
 
 
 def test_hand_over_url_sends_add(lock_file: Path, monkeypatch) -> None:
-    """URL scheme 唤起时，地址要交给已经开着的那一个。"""
-    sent: list[dict] = []
+    """URL scheme 唤起时，地址要交给后端（GUI 连的是同一个后端）。"""
+    called: list[tuple[str, list | None]] = []
 
     class _FakeClient:
-        def __init__(self, port: int, timeout: float) -> None:
+        def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def send(self, payload: dict) -> dict:
-            sent.append(payload)
+        def call(self, method: str, args=None, kwargs=None) -> dict:
+            called.append((method, args))
             return {"ok": True}
 
-    monkeypatch.setattr("sdm.ipc.client.IPCClient", _FakeClient)
+    monkeypatch.setattr("sdm.api.client.APIClient", _FakeClient)
 
     mine = SingleInstance(lock_file)
     assert mine.hand_over_url("https://example.com/a.zip") is True
-    assert sent and sent[0]["method"] == "add"
-    assert sent[0]["params"]["url"] == "https://example.com/a.zip"
+    assert called and called[0][0] == "add_url"
+    assert called[0][1] == ["https://example.com/a.zip"]
 
 
 def test_hand_over_url_is_false_when_the_reply_is_not_ok(
     lock_file: Path, monkeypatch
 ) -> None:
-    """对端没收下地址，就不能算交出去了。
+    """后端没收下地址，就不能算交出去了。
 
     交出去了才有「退出这个进程」的底气。没交出去还退出，用户点了下载
     链接，什么都没发生。
     """
 
     class _FakeClient:
-        def __init__(self, port: int, timeout: float) -> None:
+        def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def send(self, payload: dict) -> dict:
+        def call(self, method: str, args=None, kwargs=None) -> dict:
             return {"ok": False, "error": "engine is busy"}
 
-    monkeypatch.setattr("sdm.ipc.client.IPCClient", _FakeClient)
+    monkeypatch.setattr("sdm.api.client.APIClient", _FakeClient)
 
     mine = SingleInstance(lock_file)
     assert mine.hand_over_url("https://example.com/a.zip") is False

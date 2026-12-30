@@ -290,3 +290,13 @@ print(handle_message({"op": "add", "token": ensure_pair_token(),
 4. 想让旧 token 失效：在应用里点「重新生成」，或者删掉
    `~/Library/Application Support/SuperDownloadManager/browser_pair_token`
    （Windows 在 `%LOCALAPPDATA%\SuperDownloadManager\browser_pair_token`）
+
+## Userscript（Tampermonkey / Violentmonkey）
+
+不想安装未签名扩展时，可以用随应用分发的油猴脚本：
+
+1. 打开设置页「浏览器接管」→「油猴脚本」，点「复制脚本」或「保存脚本文件…」（脚本里已经填好当前配对 token）。
+2. 在 Tampermonkey / Violentmonkey 里新建脚本，粘贴保存；或把保存的 `sdm-capture.user.js` 拖进管理器。
+3. 油猴菜单里可以设置配对令牌（手动安装时用）、端口（默认 7955）、测试连接、开关悬停按钮与自动拦截。
+
+脚本做三件事：链接悬停时在链接旁边显示「用 SDM 下载」按钮；点击可下载链接时直接交给 SDM（按住 Alt 放行给浏览器，失败会回退到浏览器导航）；监听 fetch/XHR 的附件响应，弹出「用 SDM 下载」提示。

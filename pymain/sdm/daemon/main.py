@@ -1,9 +1,6 @@
-"""守护进程：后台跑引擎，监听 IPC。
+"""守护进程：后端服务。跑引擎、HTTP API、IPC、浏览器派单、剪贴板监听。
 
-对应 Swift 版 Daemon/main.swift。
-
-在 Unix socket（或 Windows TCP 回环端口）上提供 JSONL 协议。
-CLI 客户端 `sdm` 连到这里。
+Windows pywebview 客户端与 macOS SwiftUI 客户端都连它；CLI 也连它。
 
 用法：
     SDM_DAEMON=1 python -m sdm.daemon.main
@@ -23,8 +20,12 @@ import signal
 import sys
 
 from .. import paths
+from ..api.server import APIHTTPServer
+from ..api.service import ServiceBridge
+from ..clipboard import ClipboardMonitor
 from ..console import force_utf8_stdio
 from ..engine.download_engine import DownloadEngine
+from ..ipc.dispatch_server import AddRequest, DispatchServer
 from ..ipc.dispatcher import Dispatcher
 from ..ipc.server import AsyncSocketServer
 from ..logging_setup import CAT_IPC, get_logger
@@ -49,24 +50,109 @@ def daemon_mode_enabled() -> bool:
     return os.environ.get(DAEMON_ENV_VAR) == "1"
 
 
+def _dispatch_adder(service: ServiceBridge):
+    """把浏览器派单（扩展/油猴脚本）接到 service.create_task。"""
+
+    def handle(request: AddRequest):
+        headers = dict(request.headers or {})
+        if request.cookie:
+            headers.setdefault("Cookie", request.cookie)
+        if request.user_agent:
+            headers.setdefault("User-Agent", request.user_agent)
+        opts: dict = {
+            "filename": request.filename,
+            "referer": request.referer,
+            "headers": headers,
+        }
+        return service.create_task(request.url, opts)
+
+    return handle
+
+
+class BackendRuntime:
+    """后端各组件的生命周期（方便测试单独起停 / 选择不启某些组件）。"""
+
+    def __init__(self, service: ServiceBridge, engine: DownloadEngine) -> None:
+        self.service = service
+        self.engine = engine
+        self.api = APIHTTPServer(service)
+        self.dispatch: DispatchServer | None = None
+        self.clipboard: ClipboardMonitor | None = None
+        self.ipc: AsyncSocketServer | None = None
+        self.dispatcher: Dispatcher | None = None
+
+    def start_sync_services(self) -> None:
+        """起不需要事件循环的组件：HTTP API、派单、剪贴板。"""
+        self.api.start()
+
+        try:
+            self.dispatch = DispatchServer(
+                on_add_full=_dispatch_adder(self.service),
+                token_provider=self._pair_token,
+            )
+            self.dispatch.start()
+        except OSError as err:
+            log.warning(CAT_IPC, f"扩展 dispatch 服务启动失败（端口被占？）: {err}")
+            self.dispatch = None
+
+        self.clipboard = ClipboardMonitor(on_candidate=self.service.set_clipboard_candidate)
+        self.clipboard.start()
+
+    @staticmethod
+    def _pair_token() -> str:
+        try:
+            from ..ipc import native_host
+
+            return native_host.load_pair_token()
+        except Exception:
+            return ""
+
+    async def start_ipc(self) -> None:
+        self.dispatcher = Dispatcher(self.engine)
+        self.dispatcher.on_show_window = self.service.request_show_window
+        self.ipc = AsyncSocketServer(handler=self.dispatcher.handle)
+        await self.ipc.start()
+
+    async def stop(self) -> None:
+        if self.ipc is not None:
+            await self.ipc.stop()
+        if self.clipboard is not None:
+            self.clipboard.stop()
+        if self.dispatch is not None:
+            self.dispatch.stop()
+        self.api.stop()
+
+
 async def run() -> int:
     paths.ensure_dirs()
     engine = DownloadEngine()
-    dispatcher = Dispatcher(engine)
-    server = AsyncSocketServer(handler=dispatcher.handle)
+    service = ServiceBridge(engine)
+    loop = asyncio.get_running_loop()
+    service.set_loop(loop)
+    # bootstrap 在别的线程里跑：它内部用 run_coroutine_threadsafe 调引擎，
+    # 在自己那个循环线程里同步等会被死锁保护拦下来（发了就不管）。
+    await asyncio.to_thread(service.bootstrap)
 
+    runtime = BackendRuntime(service, engine)
     try:
-        await server.start()
+        runtime.start_sync_services()
+        await runtime.start_ipc()
     except OSError as err:
         print(f"[sdmd] 启动失败: {err}", file=sys.stderr)
+        await runtime.stop()
+        await engine.aclose()
         return 1
 
-    endpoint = f"127.0.0.1:{server.port}" if paths.is_windows() else server.path
-    print(f"[sdmd] 监听中: {endpoint}", flush=True)
-    log.info(CAT_IPC, f"守护进程启动，监听 {endpoint}")
+    endpoint = runtime.api.base_url
+    ipc_endpoint = (
+        f"127.0.0.1:{runtime.ipc.port}"
+        if paths.is_windows()
+        else (runtime.ipc.path if runtime.ipc else "未启动")
+    )
+    print(f"[sdmd] 监听中: {endpoint}（IPC {ipc_endpoint}）", flush=True)
+    log.info(CAT_IPC, f"守护进程启动，API {endpoint}")
 
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop.set)
@@ -77,7 +163,7 @@ async def run() -> int:
     try:
         await stop.wait()
     finally:
-        await server.stop()
+        await runtime.stop()
         await engine.aclose()
         log.info(CAT_IPC, "守护进程已停止")
     return 0

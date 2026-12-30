@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Super Download Manager</title>
+<link rel="stylesheet" href="clipboard.css">
+</head>
+<body>
+<div class="sheet">
+  <header class="sheet-head">
+    <div class="sheet-icon">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+    </div>
+    <div class="sheet-titles">
+      <h1 id="title">从剪贴板下载？</h1>
+      <p id="subtitle">该链接像是可下载文件。确认或跳过。</p>
+    </div>
+  </header>
+
+  <div class="url-box" id="urlBox"></div>
+
+  <main class="form">
+    <div class="field">
+      <label for="category" id="lblCategory">保存到分类</label>
+      <select id="category">
+        <option value="video">视频</option>
+        <option value="music">音乐</option>
+        <option value="pictures">图片</option>
+        <option value="archives">压缩包</option>
+        <option value="documents">文档</option>
+        <option value="software">程序</option>
+        <option value="other">其他</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="savePath" id="lblPath">保存路径</label>
+      <div class="row">
+        <input id="savePath" type="text" spellcheck="false">
+        <button class="btn" id="chooseBtn" type="button">选择…</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="threads" id="lblThreads">本下载的线程数</label>
+      <input id="threads" type="number" min="1" max="128">
+      <div class="hint" id="threadsHint">1 – 128</div>
+    </div>
+
+    <label class="check-row">
+      <input type="checkbox" id="disableToggle">
+      <span id="lblDisable">停止监听剪贴板</span>
+    </label>
+  </main>
+
+  <footer class="sheet-foot">
+    <button class="btn" id="skipBtn" type="button">跳过</button>
+    <button class="btn primary" id="downloadBtn" type="button">下载</button>
+  </footer>
+</div>
+<script src="clipboard.js"></script>
+</body>
+</html>

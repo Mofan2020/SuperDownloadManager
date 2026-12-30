@@ -1,6 +1,6 @@
 # Super Download Manager (SDM)
 
-> An open-source alternative to Internet Download Manager (IDM) for macOS and Windows. One Python core, one web UI, no Electron, no bundled browser runtime.
+> An open-source alternative to Internet Download Manager (IDM) for macOS and Windows. One Python core, a native SwiftUI client on macOS and a web UI on Windows, no Electron, no bundled browser runtime.
 
 IDM does it on Windows. macOS had no good equivalent. This one runs on both.
 
@@ -23,15 +23,15 @@ IDM does it on Windows. macOS had no good equivalent. This one runs on both.
 - **Automatic file categorization.** Downloads land in `~/Downloads/Video/`, `~/Downloads/Archives/` and so on. Files without extensions are identified by magic bytes.
 - **Browser takeover over Native Messaging.** Chrome, Edge, Firefox and Safari extensions hand downloads to the app and carry the page's Cookie, User-Agent and Referer with them.
 - **A task queue.** Only a bounded number of downloads run at once; the rest wait their turn and can be moved to the front or the back.
-- **`sdm` CLI.** Every command returns JSON, built to be called from shell scripts and AI agents.
-- **Background daemon with auto-start.** Survives logout and reboot.
-- **Liquid glass interface.** The window resizes freely and the layout reflows instead of clipping. Light and dark themes.
-- **macOS menu bar and Dock.** A live status line in the menu bar, the overall progress on the Dock icon, and an AppleScript dictionary.
-- **Windows tray.** The same menu behaviour in the notification area, plus a registered `superdownloadmanager://` URL scheme.
+- **`sdm` CLI.** Human-readable tables by default, `--json` (or a pipe) for machine-readable output.
+- **Backend service.** Downloads, settings, history, schedules and clipboard monitoring run in one Python service (`sdmd`) exposed over a loopback HTTP API. Every client is just a UI.
+- **Native macOS client.** SwiftUI app for macOS 15 and later with menu bar status, clipboard confirmation window and URL scheme support.
+- **Windows client.** Pywebview with a flat, solid-colour interface, system tray and a registered `superdownloadmanager://` URL scheme.
+- **Userscript support.** A Tampermonkey / Violentmonkey script captures links, media and attachment responses without installing the unsigned browser extension.
 
 ## Requirements
 
-- macOS 12 or later, or Windows 22H2 or later
+- macOS 15 or later (native SwiftUI client), or Windows 22H2 or later
 - Python 3.11 or later when running from source
 
 ## Install
@@ -66,8 +66,23 @@ sdm ping
 git clone https://github.com/Mofan2020/SuperDownloadManager.git
 cd SuperDownloadManager/pymain
 python -m pip install -r requirements.txt
+# backend service
+SDM_DAEMON=1 python -m sdm.daemon.main
+
+# Windows client
 python -m sdm.gui.main
 ```
+
+macOS SwiftUI client (macOS 15+):
+
+```sh
+cd SuperDownloadManager/macos
+xcodegen generate
+open SDM.xcodeproj   # or: xcodebuild -project SDM.xcodeproj -scheme SDM -configuration Debug build
+```
+
+The macOS app looks for `sdmd` in its bundle, then `/usr/local/bin/sdmd` and
+`~/.local/bin/sdmd`; set `SDM_BACKEND_CMD` to launch it from another location.
 
 ## CLI
 
@@ -79,15 +94,23 @@ sdm ping
 ```
 
 ```
-sdm add <url> [--referer R] [--filename F] [--category C] [--threads N]
-sdm list
-sdm pause <id> | resume <id> | cancel <id>
-sdm relink <id> <new_url>
-sdm config speed <bytes/sec> | config threads <count>
-sdm ping
+sdm add <url>... [--filename F] [--dir D] [--category C] [--threads N] [--wait]
+sdm list [--state downloading,paused]
+sdm status
+sdm watch
+sdm pause <id|all> | resume <id|all> | cancel <id>
+sdm remove <id> [--delete-file]
+sdm retry <id> | relink <id> <new_url> | clear
+sdm open <id> | reveal <id> | show
+sdm config speed 512k | config threads 16
+sdm settings [get [key] | set <key> <value>]
+sdm history [--limit N]
+sdm ping | version | doctor
 ```
 
-Every command returns one line of JSON.
+Output is a readable table on a terminal. Add `--json` (or redirect/pipeline
+the output) for JSON meant for scripts and AI agents. Task IDs may be given as
+a unique prefix.
 
 ## Browser extensions
 
@@ -101,6 +124,7 @@ HTTP server that requires a pairing token.
 - **Chrome / Edge** — load the unpacked extension from `Extensions/Chrome/` or `Extensions/Edge/`. Downloads are intercepted and the page's cookies travel with them.
 - **Firefox** — load `Extensions/Firefox/manifest.json` as a temporary add-on for full download interception.
 - **Safari** — allow the unsigned extension manually. Apple does not permit download interception in Safari, so the extension sniffs links and hands them off instead.
+- **Userscript** — install `Extensions/userscript/sdm-capture.user.js` in Tampermonkey or Violentmonkey. The script in Settings → Browser capture is pre-filled with the pairing token; it adds a hover button next to links, captures download links on click and sniffs attachment responses.
 
 ## AppleScript (macOS)
 
@@ -146,8 +170,10 @@ CLI path: `sdm relink <task_id> <new_url>`.
 ```sh
 cd pymain
 python -m pip install -r requirements.txt pyinstaller
-python scripts/build.py          # macOS .app or Windows .exe
+python scripts/build.py          # Windows .exe (macOS packaging is being migrated to the SwiftUI app)
 ```
+
+The native macOS app is built with XcodeGen + `xcodebuild` from `macos/`.
 
 Run tests:
 

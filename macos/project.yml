@@ -1,0 +1,48 @@
+name: SDM
+options:
+  bundleIdPrefix: com.skyc8266
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+targets:
+  SDM:
+    type: application
+    platform: macOS
+    sources:
+      - path: SDM
+        excludes:
+          - Info.plist
+    info:
+      path: SDM/Info.plist
+      properties:
+        CFBundleDisplayName: Super Download Manager
+        CFBundleName: Super Download Manager
+        CFBundleShortVersionString: "2.5.0"
+        CFBundleVersion: "17"
+        CFBundleIconFile: AppIcon
+        LSMinimumSystemVersion: "15.0"
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: "© Skyc8266"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.skyc8266.superdownloadmanager
+            CFBundleURLSchemes:
+              - superdownloadmanager
+        LSMultipleInstancesProhibited: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.skyc8266.superdownloadmanager
+        PRODUCT_NAME: Super Download Manager
+        MARKETING_VERSION: "2.5.0"
+        CURRENT_PROJECT_VERSION: "17"
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        GENERATE_INFOPLIST_FILE: NO
+        MACOSX_DEPLOYMENT_TARGET: "15.0"

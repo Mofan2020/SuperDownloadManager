@@ -115,6 +115,10 @@ class GuiBridge:
         self._lock = threading.Lock()
         #: 推送循环是否已经起来了（契约 §3.2）。
         self._push_started = False
+        #: 是否已经做过一次启动初始化（推设置、起计划任务、起推送循环）。
+        #: daemon、GUI 的 on_loaded、页面自己的 boot() 都会调 bootstrap，
+        #: 以前每次都把全部设置重新推给引擎；第二次起只返回状态快照。
+        self._bootstrapped = False
         #: 推送循环里记的每个任务的状态指纹，用来判断「变了才推」。
         self._push_fingerprints: dict[str, str] = {}
         #: 自动更新的进度（前端轮询 get_update_state）。
@@ -369,6 +373,11 @@ class GuiBridge:
                     self._push_fingerprints.pop(task_id, None)
                     self._emit_event("task_removed", {"id": task_id})
 
+            # 终态通知挂在推送循环上，不挂 get_tasks() 的副作用。
+            # 客户端走 SSE 之后不会定时轮询 get_tasks()，挂在那边任务
+            # 完成了也不会发通知。_notified 去重保证只发一次。
+            self._notify_terminal(tasks)
+
             self._emit_event("global_speed_updated", self._global_speed_payload(tasks))
 
             # **顺手清一下 pywebview 的回调表。**
@@ -437,6 +446,9 @@ class GuiBridge:
         self.history.open()
         settings = self.settings_store.settings
 
+        if self._bootstrapped:
+            return self._bootstrap_snapshot(settings)
+
         # 把设置推给引擎
         self._apply_engine_setting("set_speed_limit", float(settings.bandwidth_bytes_per_sec))
         self._apply_engine_setting("set_max_threads", settings.threads_default)
@@ -468,7 +480,12 @@ class GuiBridge:
         # 推送通道（契约 §3.2）。启动之后前端靠它拿更新，
         # 轮询降频到 1.5s 只当兜底。
         self.start_event_push()
+        self._bootstrapped = True
 
+        return self._bootstrap_snapshot(settings)
+
+    def _bootstrap_snapshot(self, settings: Any) -> dict:
+        """bootstrap 的返回内容（启动初始化是否已做过都一样）。"""
         return {
             "app": self.get_app_info(),
             "translations": I18n(settings.locale).catalog(),
@@ -552,7 +569,12 @@ class GuiBridge:
 
     def _set_update_state(self, **fields: Any) -> None:
         with self._lock:
+            previous_stage = self._update_state.get("stage")
             self._update_state = {**self._update_state, **fields}
+        if fields.get("stage") == "restarting" and previous_stage != "restarting":
+            # 新版本已经就位。客户端收到这个事件后自己退出——
+            # GUI 在另一个进程里，后端没法替它关窗口。
+            self._emit_event("restarting", {})
 
     def _run_update(self) -> None:
         from .. import updater
@@ -738,6 +760,7 @@ class GuiBridge:
                 "message": f"{title}：{filename}" if filename else title,
             },
         )
+        self._emit_event("task_terminal", {"kind": kind, "task": task})
 
     def get_task_chunks(self, task_id: str) -> list[dict]:
         """单个任务的分片明细。详情面板用。"""

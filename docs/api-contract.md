@@ -495,3 +495,46 @@ UA 的优先级（高 → 低）：**站点规则里的 UA** → 全局 UA → �
 
 新增键要同时写进 `_KEY_MAP`（设置键名映射）。没有历史对应键的用
 `sdm.<字段名>` 形式。
+
+---
+
+## 7. 后端 HTTP API（v2.5 前后端分离）
+
+v2.5 起下载引擎、设置、历史、计划任务、站点规则、剪贴板监听都在 `sdmd` 一个进程里；Windows pywebview、macOS SwiftUI、`sdm` CLI 与脚本都是 HTTP 客户端。§3 的 GUI 桥接方法和 §5 的旧端点保留，但客户端不再优先连 GUI 端点。
+
+### 7.1 绑定与鉴权
+
+| 项 | 值 |
+|---|---|
+| 地址 | `127.0.0.1:7958`（`version.API_PORT`；`SDM_API_PORT` 可覆盖；`paths.api_port()` / `paths.api_base_url()`） |
+| 凭据 | `config_dir()/api.token`（0600，`secrets.token_urlsafe(32)`，启动时 `ensure_api_token()` 创建，>=32 字符） |
+| 鉴权头 | `Authorization: Bearer <token>`（也接受 `X-SDM-Token`；SSE 用 `?token=`） |
+| 免鉴权 | `GET /api/health` |
+| CORS | 不发任何 CORS 头：浏览器页面读不到 token，也就调不动 |
+| 请求体上限 | 8 MB |
+
+### 7.2 端点
+
+- `GET /api/health` → `{"ok": true, "app": "SuperDownloadManager", "version": "...", "pid": 123, "api": 1}`
+- `POST /api/call`，body `{"method": "...", "args": [...], "kwargs": {...}}`（后两项可省）。成功 `200 {"ok": true, "result": ...}`；业务异常与未知方法也是 200：`{"ok": false, "error": "..."}`（未知方法文本是 `unknown method '<name>'`）；JSON 不合法 / 缺 method 是 400；token 不对是 401。
+- `GET /api/events?token=<token>` → SSE（`text/event-stream; charset=utf-8`）。连接后第一帧固定是快照：
+
+```
+data: {"kind": "snapshot", "payload": {"app": ..., "tasks": [...], "settings": {...}, "global_speed": {...}, "clipboard_candidate": {...}|null, "update_state": {...}}}
+```
+
+随后每帧一行 `data: {"kind": ..., "payload": ...}`；空闲时每 10 秒发一行注释心跳 `: ping`。事件 kind：`task_updated`、`task_removed`、`global_speed_updated`、`notice`、`settings_updated`、`task_terminal`、`clipboard_candidate`、`clipboard_dismissed`、`schedule_fired`、`show_window`、`restarting`、`cli_install`、`snapshot`。
+
+### 7.3 方法白名单（`ServiceBridge.API_METHODS`）
+
+与 §3 的 `GuiBridge` 业务方法同名同参（`api/service.py` 的 `API_METHODS` 共 73 个），按分组：任务（get_tasks/get_task/get_task_detail/get_task_chunks/add_url/create_task/pause_task/resume_task/cancel_task/retry_task/remove_task/pause_all/resume_all/clear_completed/move_task/set_task_options/set_task_proxy/set_task_speed_limit/relink_task/probe_url/get_status_summary/get_dashboard_stats/get_speed_history/compute_checksum/delete_file/open_file/reveal_in_finder/open_source_url/copy_to_clipboard/get_task_error/get_default_dir/get_logs/get_log_file_path/open_log_in_console）、设置（get_settings/get_settings_schema/save_settings/update_settings/set_language/set_global_proxy/set_global_speed_limit/set_clipboard_monitor/set_open_at_login/sync_open_at_login + bootstrap）、计划任务（get_schedules/add_schedule/remove_schedule）、站点规则（get_site_rules/add_site_rule/remove_site_rule/clear_site_rules）、历史（get_history/remove_history_entry/clear_history）、剪贴板（get_clipboard_candidate/peek_clipboard_candidate/set_clipboard_candidate/dismiss_clipboard_candidate）、浏览器接管 / 油猴（get_browser_capture_info/reset_pair_token/install_browser_extension/open_browser_extension_folder/open_browser_extensions_page/get_userscript_info/save_userscript）、更新（check_for_update/start_update/get_update_state）、其他（get_app_info/get_translations/notify/request_show_window）。
+
+生命周期方法 `set_window` / `set_loop` / `start_event_push` 与需要原生对话框的 `choose_directory` 不在 API 里（目录选择由客户端本地做）。新增 bridge 公开方法要同步 `API_METHODS`，漏了就是 `unknown method`。
+
+### 7.4 行为约定
+
+- `bootstrap()` 幂等：第一次把设置推给引擎、起计划任务与推送循环，之后只返回快照（`_bootstrapped`）。
+- 终态通知由推送循环的 `_notify_terminal` 发（不依赖 `get_tasks` 轮询），同时发 `task_terminal` 事件与 `notice`。
+- 自动更新进入 `restarting` 阶段时发 `restarting` 事件，客户端收到后退出。
+- 剪贴板候选保存在后端；`clipboard_candidate` / `clipboard_dismissed` 广播给所有界面，Windows 用独立小窗口（`clipboard.html`）、macOS 用独立 SwiftUI Window 确认。
+- 客户端：`pymain/sdm/gui/remote_bridge.py`（Windows，pywebview `js_api`，动态 `setattr` 转发 `API_METHODS`；pywebview 的 `get_functions` 用 `dir(instance)` 枚举，动态属性可见）、`macos/SDM/APIClient.swift`（URLSession `bytes(for:)` 读 SSE，断线 1s 重连）、`pymain/sdm/cli/sdmdm.py`。

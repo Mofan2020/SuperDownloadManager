@@ -2625,5 +2625,30 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 已知未做：更新包只做 sha256 校验（不验签名）；Windows 的 `.bat`
   替换流程没有在真机跑过。
 
+## v2.5 · 前后端分离、SwiftUI 客户端、油猴脚本（2026-12-30）
 
+### 结构
 
+- 后端 `sdmd` = 引擎 + `ServiceBridge`（`gui/bridge.py` 的 `GuiBridge` 子类，事件出口改 `EventHub`）+ `APIHTTPServer`（127.0.0.1:7958）+ 旧 IPC 端点 + dispatch 7955 + `ClipboardMonitor`。完整契约见 `docs/api-contract.md` §7。
+- Windows GUI（`gui/main.py`）：只起窗口、托盘、目录对话框；引擎调用经 `gui/remote_bridge.py` 的 `RemoteBridge` → HTTP；SSE 事件转 `sdmEvent(kind, payload)`，主窗口不再带引擎。`single_instance.py` 的 `ask_running_to_show` → `request_show_window`、`hand_over_url` → `add_url`。
+- Windows 皮肤：`assets/windows.css`，`index.html` 按平台加 `platform-windows` 类。所有规则限定在该类下，去渐变、去 `backdrop-filter`、实色表面 + 1px 边框、圆角收到 4–8px；macOS 的液态玻璃不动。Windows 用 `visible` 类也存在的时候注意流体玻璃类只对非 Windows 生效。
+- macOS 客户端：`macos/`（XcodeGen，`project.yml`），target `SDM`，macOS 15+，Swift 5。`APIClient.swift`（token 读同一份 `api.token`；`URLSession.bytes(for:)` 读 SSE；`connectionProxyDictionary = [:]` 绕过系统代理）→ `AppModel`（轮询 1.5s + SSE 事件；快照首帧）→ SwiftUI 视图（概览、任务列表/详情、添加、历史、schema 驱动设置、浏览器接管/油猴、剪贴板独立 Window、MenuBarExtra、独立窗口关掉不退出）。图标沿用 `pymain/resources/AppIcon.icns`。构建：`xcodegen generate` + `xcodebuild -project SDM.xcodeproj -scheme SDM build`。
+- 剪贴板候选：后端只保存候选并广播；主窗口不再弹对话框。Windows 预创建隐藏 `clipboard.html` 窗口由 `ClipboardWindowController` 显示；macOS 用独立 `Window(id: "clipboard")`。
+- 油猴脚本 `Extensions/userscript/sdm-capture.user.js`：链接悬停按钮、下载链接点击接管（Alt 放行，失败回退浏览器导航）、fetch/XHR 附件响应嗅探、`GM_registerMenuCommand` 设置 token / 端口 / 开关 / 测试连接；经 `GM_xmlhttpRequest` 打 127.0.0.1:7955 `/add`。`get_userscript_info` / `save_userscript` 把 `__SDM_PAIR_TOKEN__` 换成当前配对 token。
+
+### 已修
+
+- `bootstrap()` 幂等（`_bootstrapped`）：daemon、`main.py` 的 `on_loaded`、页面 `boot()` 多次调用不再重复推设置；`main.py` 不再推 `onBootstrap`（页面自己 `api().bootstrap()` 取）。
+- 终态通知从 `get_tasks()` 副作用移到 `_push_loop` 的 `_notify_terminal`（SSE-only 客户端不漏通知），并发 `task_terminal` 事件。
+- SSE 新连接首帧 `snapshot`（app/tasks/settings/global_speed/clipboard_candidate/update_state）。
+- `_set_update_state(stage="restarting")` 时发 `restarting` 事件。
+- 扩展 `sniffer.js`（四份保持字节一致）：`closest("a[href]")`/`video,audio`、`download` 属性、URL 用 `URL().pathname` 匹配；按钮挂 `documentElement`（body 有 transform 时 fixed 会相对 body 定位）；右侧放不下翻左侧并夹视口；240ms 隐藏宽限 + 按钮 mouseenter 取消隐藏；scroll/resize 跟随。
+- Windows 托盘驻留（两个独立故障）：① Win11 默认把新图标收进溢出区 → `win32_tray.promote_notification_icon` 写 `HKCU\Control Panel\NotifyIconSettings\<子键>\IsPromoted=1`（按 `ExecutablePath` 或 `InitialTooltip` 匹配），`TrayController._schedule_promote` 定时重试；② 登录时任务栏晚起导致装图标失败 → `_wanted` 保留，看门狗在 `notification_area_ready()` 为真时重装。另：菜单勾选状态每次现读 `get_settings()`；`update_menu` 加锁且状态行没变不刷新；托盘回调走 `RemoteBridge.call_with_timeout(3s)`。`pywebview` winforms 的 closing 事件返回 `False` 能取消关闭（`winforms.py:400-403` 已核对）。
+- CLI 重写（859 行）：APIClient、24 个子命令、`--json`/非 TTY 自动 JSON、`--wait` 进度、`doctor/watch/status/settings/history`、ID 前缀解析；`console.py` 在 Windows 额外 `SetConsoleOutputCP(65001)`。
+- 打包/发布流程：macOS 仍是旧的 PyInstaller 路径（`build.py --mac` 打的是 pywebview GUI）；SwiftUI 应用尚未接入 `build.py` / release workflow，发布前需要把 macOS job 换成 xcodegen + xcodebuild 并把 `sdmd` 作为 helper 放进 `.app/Contents/Resources`。
+
+### 验证
+
+- `pytest tests -o addopts="" -q`：1046 passed, 3 skipped；`ruff check sdm tests scripts`（0.12.12）通过；8 个 `.mjs` 套件全 PASS。
+- 实测：单独起 daemon 后 `/api/health`、`sdm ping/status/doctor/settings`、`test_api_server.py` 端到端通过；Swift `APIClient` 探针（同源码编译）对真实后端跑通 health / get_settings / schema / get_tasks / create_task / dashboard / translations / get_userscript_info(token 注入) / SSE 首帧 snapshot；`AppModel` 探针跑通 start / saveSetting / refreshBrowserCapture / addTask / loadTaskDetail / cancel / remove / refreshHistory（settings 30、schema 8、translations 390、userscript 脚本含 token）；`xcodebuild` Debug 构建 `SDM` 成功。
+- 未验证：Windows 真机的托盘提升、关窗驻留、pywebview 窗口启动与扁平皮肤；油猴脚本在真实 Tampermonkey 里的交互；SwiftUI 界面的实际点击（只做了编译与 APIClient 探针）。
