@@ -153,6 +153,12 @@ struct RecentItem: Identifiable {
     var finishedAt: Double = 0
 }
 
+struct CategoryStat: Identifiable {
+    let id: String
+    var count: Int = 0
+    var bytes: Int = 0
+}
+
 struct DashboardStats {
     var activeCount: Int = 0
     var activeSpeed: Double = 0
@@ -161,6 +167,7 @@ struct DashboardStats {
     var totalDownloads: Int = 0
     var totalBytes: Int = 0
     var totalFailed: Int = 0
+    var byCategory: [CategoryStat] = []
     var recent: [RecentItem] = []
 
     static func parse(_ raw: Any?) -> DashboardStats? {
@@ -176,6 +183,15 @@ struct DashboardStats {
         out.totalDownloads = intVal(totals["downloads"])
         out.totalBytes = intVal(totals["bytes"])
         out.totalFailed = intVal(totals["failed"])
+        if let rows = totals["by_category"] as? [[String: Any]] {
+            out.byCategory = rows.map { row in
+                CategoryStat(
+                    id: stringVal(row["id"]),
+                    count: intVal(row["count"]),
+                    bytes: intVal(row["bytes"])
+                )
+            }
+        }
         if let recent = d["recent"] as? [Any] {
             out.recent = recent.compactMap { item -> RecentItem? in
                 guard let dict = item as? [String: Any] else { return nil }
@@ -254,6 +270,44 @@ struct TaskChunk: Identifiable {
     var fraction: Double {
         guard length > 0 else { return 0 }
         return min(1, max(0, Double(doneBytes) / Double(length)))
+    }
+}
+
+struct SiteRuleItem: Identifiable, Equatable {
+    let id: String
+    var host: String = ""
+    var referer: String = ""
+    var userAgent: String = ""
+    var cookies: String = ""
+    var basicAuthUser: String = ""
+
+    init?(dict: [String: Any]) {
+        let rid = stringVal(dict["id"])
+        let host = stringVal(dict["host"])
+        guard !rid.isEmpty, !host.isEmpty else { return nil }
+        id = rid
+        self.host = host
+        referer = stringVal(dict["referer"])
+        userAgent = stringVal(dict["user_agent"])
+        cookies = stringVal(dict["cookies"])
+        basicAuthUser = stringVal(dict["basic_auth_user"])
+    }
+}
+
+struct ScheduleItem: Identifiable, Equatable {
+    let id: String
+    var url: String = ""
+    var fireAt: Double = 0
+    var note: String = ""
+
+    init?(dict: [String: Any]) {
+        let rid = stringVal(dict["id"])
+        let url = stringVal(dict["url"])
+        guard !rid.isEmpty, !url.isEmpty else { return nil }
+        id = rid
+        self.url = url
+        fireAt = doubleVal(dict["fire_at"])
+        note = stringVal(dict["note"])
     }
 }
 

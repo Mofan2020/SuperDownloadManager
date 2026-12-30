@@ -535,6 +535,7 @@ data: {"kind": "snapshot", "payload": {"app": ..., "tasks": [...], "settings": {
 
 ### 7.4 行为约定
 
+- `get_translations` 可选参数 `locale`（如 `"zh-Hans"`）；不传沿用设置里的语言。Swift 客户端界面固定中文，设置 schema 的文案统一取 `zh-Hans`。
 - `bootstrap()` 幂等：第一次把设置推给引擎、起计划任务与推送循环，之后只返回快照（`_bootstrapped`）。
 - 终态通知由推送循环的 `_notify_terminal` 发（不依赖 `get_tasks` 轮询），同时发 `task_terminal` 事件与 `notice`。
 - 自动更新进入 `restarting` 阶段时发 `restarting` 事件，客户端收到后退出。

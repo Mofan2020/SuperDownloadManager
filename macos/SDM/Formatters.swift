@@ -40,3 +40,15 @@ func formatCount(_ value: Int) -> String {
     f.numberStyle = .decimal
     return f.string(from: NSNumber(value: value)) ?? "\(value)"
 }
+
+func formatDateTime(_ timestamp: Double) -> String {
+    guard timestamp > 0 else { return "—" }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.dateFormat = "M月d日 HH:mm"
+    return formatter.string(from: Date(timeIntervalSince1970: timestamp))
+}
+
+func hostOf(_ url: String) -> String {
+    URL(string: url)?.host?.replacingOccurrences(of: "www.", with: "") ?? ""
+}

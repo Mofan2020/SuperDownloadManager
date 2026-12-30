@@ -217,12 +217,16 @@ class ServiceBridge(GuiBridge):
             "update_state": self.get_update_state(),
         }
 
-    def get_translations(self) -> dict:
-        """当前语言下的全部文案（剪贴板小窗口等独立页面用）。"""
+    def get_translations(self, locale: str = "") -> dict:
+        """当前语言下的全部文案（剪贴板小窗口等独立页面用）。
+
+        `locale` 可显式指定语言（Swift 客户端界面固定中文，读取 schema 文案时传
+        `zh-Hans`）；留空沿用设置里的语言。
+        """
         from ..i18n import I18n
 
-        locale = self.settings_store.settings.locale
-        return {"locale": locale, "translations": I18n(locale).catalog()}
+        chosen = locale or self.settings_store.settings.locale
+        return {"locale": chosen, "translations": I18n(chosen).catalog()}
 
     def get_userscript_info(self) -> dict:
         """油猴脚本的路径、内容与配对信息。

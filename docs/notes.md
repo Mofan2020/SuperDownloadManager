@@ -7,7 +7,7 @@
 
 - **是什么**：IDM 对标的下载管理器。Python 版（`pymain/`，包名 `sdm`）+ 浏览器扩展
   （`Extensions/`）接管浏览器下载，pywebview 做界面，支持 Windows 与 macOS。
-- **当前版本**：v2.3.2（`pymain/sdm/version.py` 是唯一事实源）。
+- **当前版本**：v2.5.1（`pymain/sdm/version.py` 是唯一事实源）。
 - **Swift 版已全部并入 main 并删除**，仓库里只剩 `pymain/` 与 `Extensions/`。
   早期 Swift 版的决策记录还留着（很多行为的由来在那里），代码在 git 历史里。
 - **不支持 Linux**，也没有支持计划。
@@ -2653,3 +2653,21 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 实测：单独起 daemon 后 `/api/health`、`sdm ping/status/doctor/settings`、`test_api_server.py` 端到端通过；Swift `APIClient` 探针（同源码编译）对真实后端跑通 health / get_settings / schema / get_tasks / create_task / dashboard / translations / get_userscript_info(token 注入) / SSE 首帧 snapshot；`AppModel` 探针跑通 start / saveSetting / refreshBrowserCapture / addTask / loadTaskDetail / cancel / remove / refreshHistory（settings 30、schema 8、translations 390、userscript 脚本含 token）；`xcodebuild` Debug 构建 `SDM` 成功。
 - 打包验证：`build.py --mac` 真跑通过（48s，Swift app + 三个 helper，共享 runtime 校验通过，`codesign --verify --deep --strict` 通过）；从打包后的 app 里直接起 `sdmd-daemon/sdmd` 与 `sdm-cli/sdm ping/version` 跑通（临时端口 17960）。`build.py` 的 DMG 输出测试时写到临时 HOME，没有留在仓库。
 - 未验证：Windows 真机的托盘提升、关窗驻留、pywebview 窗口启动与扁平皮肤；油猴脚本在真实 Tampermonkey 里的交互；SwiftUI 界面的实际点击（只做了编译、APIClient/AppModel 探针与打包）；Swift AppleScript 事件处理器未用 osascript 实发测试；`ensure_bundle_installed` 未在真打包版里调用（会写 LaunchAgent 与 /usr/local/bin）。
+
+## v2.5.1 · SwiftUI 客户端补全、Dock 显示修复（2026-12-30）
+
+### 改动
+
+- macOS 侧边栏补齐 7 个分类、各状态与分类任务计数、计划任务与历史入口；任务状态过滤拆开 `downloading` 与 `queued`，新增按分类过滤、任务搜索与排序（默认/名称/进度/大小/速度）。分类与状态图标、卡片材质、胶囊标签统一由 `Theme.swift` 提供。
+- 新增计划任务页（列表、新建、删除、相对时间）与站点规则设置页（主机名必填，Referer/UA/Cookie/Basic 用户名与密码，密码走钥匙串，单条删除与全部清除带确认）。设置左侧导航固定 9 项：通用/下载默认值/网络/分类/站点规则/浏览器接管/启动/日志/关于；通用等分区从 `get_settings_schema` 渲染并过滤 `platforms` 不含 `macos` 的项（如 `toolbar_show_labels`）；分类页按 F143 只读列出 7 类扩展名，并带自动分类总开关。
+- 设置 schema 的标签与提示固定读 `zh-Hans`：`ServiceBridge.get_translations(locale="")` 支持覆盖语言（留空沿用设置语言），Swift 端调用时传 `zh-Hans`，避免系统语言英文时中文界面里混入英文标签。
+- Dock 图标隐藏：`SDMAppDelegate` 监听 `NSWindow.didBecomeKey/willClose` 与 `.sdmDockVisibilitySettingChanged`（AppModel 在 `hide_dock_when_window_closed` 改变时发通知），按是否存在可见普通窗口在 `.regular` 与 `.accessory` 之间切换；延迟 0.15 秒处理，避免关窗瞬间 Dock 闪动；`showMainWindow()` 恢复 `.regular`。只统计 `level == .normal`、能成为 key、非 sheet、非 nonactivating 面板的窗口。
+- 菜单栏与命令：状态区显示活动任务数与实时速度，新增计划任务、设置、在访达中显示下载目录、关于、快捷键 ⌘0/⌘N/⌘,、⌘Q；主菜单新增「前往」（⌘1–⌘5）与刷新（⌘R）。
+- 界面重排：概览快速添加 + 4 张统计卡 + 活跃任务 + 最近完成 + 分类统计；任务行与详情卡片；添加下载与剪贴板窗口（表单校验、目录恢复默认、成功提示 0.8 秒后关闭）。
+- 版本 2.5.1（`version.py`、`pyproject.toml`、四个扩展 manifest），`BUILD_NUMBER=18`。
+
+### 验证
+
+- `xcodebuild` Debug `BUILD SUCCEEDED`；offline 探针（同源码编译 `AppModel`）验证站点规则增查删清、计划任务增查删、`hide_dock_when_window_closed` 保存后模型与通知联动；`NSHostingView` 离屏截图核对概览、设置通用/分类/站点规则/浏览器接管、计划任务页渲染与中文字段（离屏截图不反映系统侧栏选中高亮与材质，不代表真机视觉已验证）。
+- 新增 `tests/test_api_server.py::test_translations_locale_override` 覆盖 `get_translations` 语言覆盖与 schema 分区。
+- 未验证：真机窗口关闭后 Dock 隐藏与菜单栏唤回（需要实际点击验证）；计划任务到点触发在 Swift 界面的刷新表现；Windows 侧未改动。

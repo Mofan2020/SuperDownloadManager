@@ -69,6 +69,19 @@ def test_api_methods_all_exist_on_bridge(backend) -> None:
         assert callable(getattr(svc, name, None)), name
 
 
+def test_translations_locale_override(backend) -> None:
+    server, _ = backend
+    client = APIClient(base_url=server.base_url, token=server.token)
+    zh = client.call("get_translations", ["zh-Hans"])
+    en = client.call("get_translations", ["en"])
+    assert zh["locale"] == "zh-Hans"
+    assert "settingsLanguage" in zh["translations"]
+    assert zh["translations"]["settingsLanguage"] != en["translations"]["settingsLanguage"]
+    schema = client.call("get_settings_schema")
+    ids = [section["id"] for section in schema["sections"]]
+    assert "categories" in ids and "general" in ids
+
+
 def test_cli_end_to_end(tmp_path: Path, monkeypatch, capsys) -> None:
     """起后端 + 本地 HTTP 下载，跑 CLI 的 add/list/pause/resume/remove。"""
     from http.server import HTTPServer, SimpleHTTPRequestHandler

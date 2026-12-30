@@ -5,34 +5,96 @@ enum SidebarItem: String, CaseIterable, Hashable {
     case dashboard
     case all
     case downloading
+    case queued
+    case paused
     case completed
     case failed
+    case video
+    case music
+    case pictures
+    case archives
+    case documents
+    case software
+    case other
     case history
+    case schedule
     case settings
+
+    static let stateItems: [SidebarItem] = [.all, .downloading, .queued, .paused, .completed, .failed]
+    static let categoryItems: [SidebarItem] = [.video, .music, .pictures, .archives, .documents, .software, .other]
 
     var title: String {
         switch self {
         case .dashboard: return "概览"
         case .all: return "全部下载"
         case .downloading: return "正在下载"
+        case .queued: return "等待中"
+        case .paused: return "已暂停"
         case .completed: return "已完成"
-        case .failed: return "失败"
+        case .failed: return "已失败"
+        case .video: return "视频"
+        case .music: return "音乐"
+        case .pictures: return "图片"
+        case .archives: return "压缩包"
+        case .documents: return "文档"
+        case .software: return "软件"
+        case .other: return "其他"
         case .history: return "历史记录"
+        case .schedule: return "计划任务"
         case .settings: return "设置"
         }
     }
 
     var icon: String {
         switch self {
-        case .dashboard: return "gauge.with.dots.needle.67percent"
-        case .all: return "list.bullet"
+        case .dashboard: return "square.grid.2x2"
+        case .all: return "tray.full"
         case .downloading: return "arrow.down.circle"
+        case .queued: return "clock"
+        case .paused: return "pause.circle"
         case .completed: return "checkmark.circle"
         case .failed: return "exclamationmark.triangle"
+        case .video: return "film"
+        case .music: return "music.note"
+        case .pictures: return "photo"
+        case .archives: return "archivebox"
+        case .documents: return "doc.text"
+        case .software: return "shippingbox"
+        case .other: return "folder"
         case .history: return "clock.arrow.circlepath"
+        case .schedule: return "calendar.badge.clock"
         case .settings: return "gearshape"
         }
     }
+
+    /// 分类筛选对应的任务 category 值；非分类项返回 nil。
+    var categoryValue: String? {
+        switch self {
+        case .video: return "video"
+        case .music: return "music"
+        case .pictures: return "pictures"
+        case .archives: return "archives"
+        case .documents: return "documents"
+        case .software: return "software"
+        case .other: return "other"
+        default: return nil
+        }
+    }
+
+    var isTaskFilter: Bool {
+        switch self {
+        case .all, .downloading, .queued, .paused, .completed, .failed,
+             .video, .music, .pictures, .archives, .documents, .software, .other:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+extension Notification.Name {
+    /// 设置页的「关闭所有窗口后隐藏 Dock 图标」发生改变。
+    static let sdmDockVisibilitySettingChanged = Notification.Name("sdm.dockVisibilitySettingChanged")
 }
 
 @MainActor
@@ -61,6 +123,18 @@ final class AppModel: ObservableObject {
     @Published var appVersion = ""
     @Published var taskDetails: [String: TaskDetail] = [:]
     @Published var loadingDetail: String?
+    @Published var siteRules: [SiteRuleItem] = []
+    @Published var schedules: [ScheduleItem] = []
+    @Published var hideDockWhenClosed = false {
+        didSet {
+            guard oldValue != hideDockWhenClosed else { return }
+            NotificationCenter.default.post(
+                name: .sdmDockVisibilitySettingChanged,
+                object: nil,
+                userInfo: ["hide": hideDockWhenClosed]
+            )
+        }
+    }
 
     weak var mainWindow: NSWindow?
 
@@ -116,6 +190,8 @@ final class AppModel: ObservableObject {
         await loadSchemaIfNeeded()
         await loadTranslationsIfNeeded()
         await refreshDashboard()
+        await refreshSiteRules()
+        await refreshSchedules()
     }
 
     private func startPolling() {
@@ -161,11 +237,18 @@ final class AppModel: ObservableObject {
     func refreshSettings() async {
         guard connected else { return }
         do {
-            settings = try await client.dict("get_settings")
+            let next = try await client.dict("get_settings")
+            settings = next
+            syncDockSetting(from: next)
         } catch {}
     }
 
-    private func loadSchemaIfNeeded() async {
+    private func syncDockSetting(from dict: [String: Any]) {
+        let hide = boolVal(dict["hide_dock_when_window_closed"])
+        if hide != hideDockWhenClosed { hideDockWhenClosed = hide }
+    }
+
+    func loadSchemaIfNeeded() async {
         if !schema.isEmpty { return }
         do {
             let raw = try await client.dict("get_settings_schema")
@@ -176,7 +259,9 @@ final class AppModel: ObservableObject {
     private func loadTranslationsIfNeeded() async {
         if !translations.isEmpty { return }
         do {
-            let raw = try await client.dict("get_translations")
+            // Swift 客户端界面固定中文，设置 schema 的文案也统一取简体中文，
+            // 避免系统语言是英文时界面里混进一半英文标签。
+            let raw = try await client.dict("get_translations", ["zh-Hans"])
             if let map = raw["translations"] as? [String: Any] {
                 translations = map.compactMapValues { $0 as? String }
             }
@@ -197,6 +282,89 @@ final class AppModel: ObservableObject {
             let arr = try await client.array("get_history", [500])
             history = arr.compactMap { HistoryEntry(dict: $0) }
         } catch {}
+    }
+
+    func refreshSiteRules() async {
+        guard connected else { return }
+        do {
+            let arr = try await client.array("get_site_rules")
+            siteRules = arr.compactMap { SiteRuleItem(dict: $0) }
+        } catch {}
+    }
+
+    @discardableResult
+    func addSiteRule(
+        host: String,
+        referer: String,
+        userAgent: String,
+        cookies: String,
+        user: String,
+        password: String
+    ) async -> Bool {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedHost.isEmpty else {
+            showToast("主机名不能为空", error: true)
+            return false
+        }
+        let res = await callDict("add_site_rule", [
+            trimmedHost, referer, userAgent, cookies, user, password,
+        ])
+        if !boolVal(res["ok"]) {
+            if let err = res["error"] as? String, !err.isEmpty, err != "操作失败" {
+                showToast(err, error: true)
+            }
+            return false
+        }
+        await refreshSiteRules()
+        showToast("已添加 \(trimmedHost) 的站点规则", error: false)
+        return true
+    }
+
+    func removeSiteRule(_ id: String) async {
+        _ = await callDict("remove_site_rule", [id])
+        await refreshSiteRules()
+    }
+
+    func clearSiteRules() async {
+        _ = await callDict("clear_site_rules", [])
+        await refreshSiteRules()
+    }
+
+    func refreshSchedules() async {
+        guard connected else { return }
+        do {
+            let arr = try await client.array("get_schedules")
+            schedules = arr.compactMap { ScheduleItem(dict: $0) }
+                .sorted { $0.fireAt < $1.fireAt }
+        } catch {}
+    }
+
+    @discardableResult
+    func addSchedule(url: String, fireAt: Date, note: String) async -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") else {
+            showToast("请输入有效的 http(s) 链接", error: true)
+            return false
+        }
+        guard fireAt > Date().addingTimeInterval(-1) else {
+            showToast("触发时间必须晚于现在", error: true)
+            return false
+        }
+        let res = await callDict("add_schedule", [trimmed, fireAt.timeIntervalSince1970, note])
+        if !boolVal(res["ok"]) {
+            if let err = res["error"] as? String, !err.isEmpty, err != "操作失败" {
+                showToast(err, error: true)
+            }
+            return false
+        }
+        await refreshSchedules()
+        showToast("已添加计划任务", error: false)
+        return true
+    }
+
+    func removeSchedule(_ id: String) async {
+        _ = await callDict("remove_schedule", [id])
+        await refreshSchedules()
     }
 
     func loadTaskDetail(_ id: String) async {
@@ -265,7 +433,10 @@ final class AppModel: ObservableObject {
         case "clipboard_dismissed":
             clipboardCandidate = nil
         case "schedule_fired":
-            Task { await refreshTasks() }
+            Task {
+                await refreshTasks()
+                await refreshSchedules()
+            }
         case "task_terminal":
             if view == .dashboard || view == .history {
                 Task {
@@ -293,6 +464,7 @@ final class AppModel: ObservableObject {
         }
         if let s = dict["settings"] as? [String: Any] {
             settings = s
+            syncDockSetting(from: s)
         }
         if let gs = dict["global_speed"] as? [String: Any] {
             summary.speed = doubleVal(gs["bytes_per_sec"])
@@ -464,6 +636,7 @@ final class AppModel: ObservableObject {
     }
 
     func showMainWindow() {
+        NSApp.setActivationPolicy(.regular)
         if let window = mainWindow {
             window.makeKeyAndOrderFront(nil)
         }
@@ -480,13 +653,43 @@ final class AppModel: ObservableObject {
     func filteredTasks(for item: SidebarItem) -> [TaskItem] {
         switch item {
         case .downloading:
-            return tasks.filter { $0.state == "downloading" || $0.state == "queued" }
+            return tasks.filter { $0.state == "downloading" }
+        case .queued:
+            return tasks.filter { $0.state == "queued" }
+        case .paused:
+            return tasks.filter { $0.state == "paused" }
         case .completed:
             return tasks.filter { $0.state == "completed" }
         case .failed:
             return tasks.filter { $0.state == "failed" || $0.state == "awaiting_new_link" }
+        case .video, .music, .pictures, .archives, .documents, .software, .other:
+            guard let category = item.categoryValue else { return tasks }
+            return tasks.filter { $0.category == category }
         default:
             return tasks
+        }
+    }
+
+    func count(for item: SidebarItem) -> Int? {
+        switch item {
+        case .dashboard, .history, .schedule, .settings:
+            return nil
+        case .all:
+            return tasks.count
+        default:
+            if item.isTaskFilter {
+                return filteredTasks(for: item).count
+            }
+            return nil
+        }
+    }
+
+    var categoryStats: [CategoryStat] {
+        let grouped = Dictionary(grouping: tasks, by: { $0.category })
+        return SidebarItem.categoryItems.compactMap { item in
+            guard let key = item.categoryValue else { return nil }
+            let list = grouped[key] ?? []
+            return CategoryStat(id: key, count: list.count, bytes: list.reduce(0) { $0 + $1.bytesDone })
         }
     }
 }
