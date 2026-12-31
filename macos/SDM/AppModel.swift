@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-enum SidebarItem: String, CaseIterable, Hashable {
+enum SidebarItem: Hashable {
     case dashboard
     case all
     case downloading
@@ -9,19 +9,12 @@ enum SidebarItem: String, CaseIterable, Hashable {
     case paused
     case completed
     case failed
-    case video
-    case music
-    case pictures
-    case archives
-    case documents
-    case software
-    case other
+    case category(String)
     case history
     case schedule
     case settings
 
     static let stateItems: [SidebarItem] = [.all, .downloading, .queued, .paused, .completed, .failed]
-    static let categoryItems: [SidebarItem] = [.video, .music, .pictures, .archives, .documents, .software, .other]
 
     var title: String {
         switch self {
@@ -32,13 +25,7 @@ enum SidebarItem: String, CaseIterable, Hashable {
         case .paused: return "已暂停"
         case .completed: return "已完成"
         case .failed: return "已失败"
-        case .video: return "视频"
-        case .music: return "音乐"
-        case .pictures: return "图片"
-        case .archives: return "压缩包"
-        case .documents: return "文档"
-        case .software: return "软件"
-        case .other: return "其他"
+        case .category: return "分类"
         case .history: return "历史记录"
         case .schedule: return "计划任务"
         case .settings: return "设置"
@@ -54,13 +41,7 @@ enum SidebarItem: String, CaseIterable, Hashable {
         case .paused: return "pause.circle"
         case .completed: return "checkmark.circle"
         case .failed: return "exclamationmark.triangle"
-        case .video: return "film"
-        case .music: return "music.note"
-        case .pictures: return "photo"
-        case .archives: return "archivebox"
-        case .documents: return "doc.text"
-        case .software: return "shippingbox"
-        case .other: return "folder"
+        case .category: return "folder"
         case .history: return "clock.arrow.circlepath"
         case .schedule: return "calendar.badge.clock"
         case .settings: return "gearshape"
@@ -69,22 +50,15 @@ enum SidebarItem: String, CaseIterable, Hashable {
 
     /// 分类筛选对应的任务 category 值；非分类项返回 nil。
     var categoryValue: String? {
-        switch self {
-        case .video: return "video"
-        case .music: return "music"
-        case .pictures: return "pictures"
-        case .archives: return "archives"
-        case .documents: return "documents"
-        case .software: return "software"
-        case .other: return "other"
-        default: return nil
-        }
+        if case .category(let id) = self { return id }
+        return nil
     }
 
     var isTaskFilter: Bool {
         switch self {
-        case .all, .downloading, .queued, .paused, .completed, .failed,
-             .video, .music, .pictures, .archives, .documents, .software, .other:
+        case .all, .downloading, .queued, .paused, .completed, .failed:
+            return true
+        case .category:
             return true
         default:
             return false
@@ -125,6 +99,8 @@ final class AppModel: ObservableObject {
     @Published var loadingDetail: String?
     @Published var siteRules: [SiteRuleItem] = []
     @Published var schedules: [ScheduleItem] = []
+    @Published var categories: [CategoryDef] = []
+    @Published var localeRestartPending = false
     @Published var hideDockWhenClosed = false {
         didSet {
             guard oldValue != hideDockWhenClosed else { return }
@@ -143,6 +119,8 @@ final class AppModel: ObservableObject {
     private var eventTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var pollCounter = 0
+    private var startupLocale: String?
+    private var updateTerminationScheduled = false
 
     init(client: APIClient = APIClient()) {
         self.client = client
@@ -192,6 +170,8 @@ final class AppModel: ObservableObject {
         await refreshDashboard()
         await refreshSiteRules()
         await refreshSchedules()
+        await refreshCategories()
+        await refreshUpdateState()
     }
 
     private func startPolling() {
@@ -212,6 +192,10 @@ final class AppModel: ObservableObject {
         if pollCounter % 4 == 0 { await refreshSettings() }
         if view == .dashboard { await refreshDashboard() }
         if view == .history { await refreshHistory() }
+        if view == .settings { await refreshUpdateState() }
+        if let selected = selectedTaskID {
+            await loadTaskDetail(selected, quiet: true)
+        }
     }
 
     func refreshTasks() async {
@@ -240,12 +224,19 @@ final class AppModel: ObservableObject {
             let next = try await client.dict("get_settings")
             settings = next
             syncDockSetting(from: next)
+            syncLocaleStartup(from: next)
         } catch {}
     }
 
     private func syncDockSetting(from dict: [String: Any]) {
         let hide = boolVal(dict["hide_dock_when_window_closed"])
         if hide != hideDockWhenClosed { hideDockWhenClosed = hide }
+    }
+
+    private func syncLocaleStartup(from dict: [String: Any]) {
+        let current = stringVal(dict["locale"])
+        if startupLocale == nil { startupLocale = current }
+        localeRestartPending = current != (startupLocale ?? current)
     }
 
     func loadSchemaIfNeeded() async {
@@ -367,9 +358,122 @@ final class AppModel: ObservableObject {
         await refreshSchedules()
     }
 
-    func loadTaskDetail(_ id: String) async {
-        loadingDetail = id
-        defer { if loadingDetail == id { loadingDetail = nil } }
+    func refreshCategories() async {
+        guard connected else { return }
+        do {
+            let arr = try await client.array("get_categories")
+            let parsed = arr.compactMap { CategoryDef(dict: $0) }
+            if !parsed.isEmpty { categories = parsed }
+        } catch {}
+    }
+
+    func categoryName(_ id: String) -> String {
+        if let item = categories.first(where: { $0.id == id }) { return item.name }
+        switch id {
+        case "video": return "视频"
+        case "music": return "音乐"
+        case "pictures": return "图片"
+        case "archives": return "压缩包"
+        case "documents": return "文档"
+        case "software": return "软件"
+        case "other": return "其他"
+        default: return id
+        }
+    }
+
+    func categoryIconName(_ id: String) -> String {
+        switch id {
+        case "video": return "film"
+        case "music": return "music.note"
+        case "pictures": return "photo"
+        case "archives": return "archivebox"
+        case "documents": return "doc.text"
+        case "software": return "shippingbox"
+        case "other": return "folder"
+        default: return "folder"
+        }
+    }
+
+    func viewTitle(_ item: SidebarItem) -> String {
+        if case .category(let id) = item { return categoryName(id) }
+        return item.title
+    }
+
+    @discardableResult
+    func saveCategory(_ payload: [String: Any]) async -> (Bool, String) {
+        let res = await callDict("save_category", [payload])
+        if !boolVal(res["ok"]) {
+            return (false, stringVal(res["error"] ?? "保存分类失败"))
+        }
+        if let arr = res["categories"] as? [[String: Any]] {
+            let parsed = arr.compactMap { CategoryDef(dict: $0) }
+            if !parsed.isEmpty { categories = parsed }
+        } else {
+            await refreshCategories()
+        }
+        return (true, "")
+    }
+
+    @discardableResult
+    func deleteCategory(_ id: String) async -> (Bool, String) {
+        let res = await callDict("delete_category", [id])
+        if !boolVal(res["ok"]) {
+            return (false, stringVal(res["error"] ?? "删除分类失败"))
+        }
+        if let arr = res["categories"] as? [[String: Any]] {
+            let parsed = arr.compactMap { CategoryDef(dict: $0) }
+            if !parsed.isEmpty { categories = parsed }
+        } else {
+            await refreshCategories()
+        }
+        if view == .category(id) { view = .all }
+        return (true, "")
+    }
+
+    @discardableResult
+    func restoreDefaultCategories() async -> Bool {
+        let res = await callDict("restore_default_categories")
+        if !boolVal(res["ok"]) {
+            return false
+        }
+        if let arr = res["categories"] as? [[String: Any]] {
+            let parsed = arr.compactMap { CategoryDef(dict: $0) }
+            if !parsed.isEmpty { categories = parsed }
+        } else {
+            await refreshCategories()
+        }
+        return true
+    }
+
+    func refreshUpdateState() async {
+        guard connected else { return }
+        do {
+            let dict = try await client.dict("get_update_state")
+            if !dict.isEmpty { updateState = dict }
+        } catch {}
+    }
+
+    @discardableResult
+    func startUpdate() async -> Bool {
+        updateState = [
+            "stage": "checking",
+            "progress": 0.0,
+            "version": stringVal(updateState["version"]),
+            "error": NSNull(),
+        ]
+        let res = await callDict("start_update")
+        if !boolVal(res["ok"]) {
+            let message = stringVal(res["error"] ?? "无法开始更新")
+            if !message.isEmpty { showToast(message, error: true) }
+            await refreshUpdateState()
+            return false
+        }
+        return true
+    }
+
+    func loadTaskDetail(_ id: String, quiet: Bool = false) async {
+        if !quiet { loadingDetail = id }
+        defer { if !quiet && loadingDetail == id { loadingDetail = nil } }
         do {
             let raw = try await client.dict("get_task_detail", [id])
             taskDetails[id] = TaskDetail.parse(raw)
@@ -444,8 +548,29 @@ final class AppModel: ObservableObject {
                     await refreshDashboard()
                 }
             }
+        case "update_state":
+            if let dict = payload as? [String: Any] {
+                updateState = dict
+            }
+        case "categories_updated":
+            if let arr = payload as? [[String: Any]] {
+                let parsed = arr.compactMap { CategoryDef(dict: $0) }
+                if !parsed.isEmpty { categories = parsed }
+            } else {
+                Task { await refreshCategories() }
+            }
         case "restarting":
-            showToast("新版本已就位，请重新打开应用", error: false)
+            updateState = ["stage": "restarting", "progress": 100.0, "version": updateState["version"] ?? NSNull(), "error": NSNull()]
+            showToast("更新已安装，应用即将重启…", error: false)
+            if !updateTerminationScheduled {
+                updateTerminationScheduled = true
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                    if Task.isCancelled { return }
+                    _ = self
+                    NSApp.terminate(nil)
+                }
+            }
         default:
             break
         }
@@ -662,8 +787,7 @@ final class AppModel: ObservableObject {
             return tasks.filter { $0.state == "completed" }
         case .failed:
             return tasks.filter { $0.state == "failed" || $0.state == "awaiting_new_link" }
-        case .video, .music, .pictures, .archives, .documents, .software, .other:
-            guard let category = item.categoryValue else { return tasks }
+        case .category(let category):
             return tasks.filter { $0.category == category }
         default:
             return tasks
@@ -686,10 +810,9 @@ final class AppModel: ObservableObject {
 
     var categoryStats: [CategoryStat] {
         let grouped = Dictionary(grouping: tasks, by: { $0.category })
-        return SidebarItem.categoryItems.compactMap { item in
-            guard let key = item.categoryValue else { return nil }
-            let list = grouped[key] ?? []
-            return CategoryStat(id: key, count: list.count, bytes: list.reduce(0) { $0 + $1.bytesDone })
+        return categories.map { item in
+            let list = grouped[item.id] ?? []
+            return CategoryStat(id: item.id, count: list.count, bytes: list.reduce(0) { $0 + $1.bytesDone })
         }
     }
 }

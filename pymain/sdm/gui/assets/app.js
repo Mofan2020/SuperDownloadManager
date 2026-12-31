@@ -2185,8 +2185,8 @@ function toggleRow(label, hint, key, options, value) {
       class: "select", style: "width:auto;min-width:120px",
       onchange: async (e) => {
         if (key === "locale") {
-          const res = await api()?.set_language(e.target.value);
-          if (res?.translations) { State.strings = res.translations; State.locale = e.target.value; applyStaticI18n(); }
+          await saveSettings({ locale: e.target.value });
+          alert(t("settingsLanguageRestart"));
         } else {
           // 主题要立刻生效——等一次往返用户会以为没点上。
           if (key === "theme") applyTheme(e.target.value);
@@ -2576,8 +2576,18 @@ function renderUpdateCard() {
 
   const nodes = [
     el("div", { class: "field-row", style: "justify-content:center;margin-top:12px" }, [checkBtn, installBtn]),
-    status ? el("div", { class: "field-hint", text: status }) : null,
   ];
+  if (st && (st.stage === "downloading" || st.stage === "installing")) {
+    const pct = st.stage === "installing" ? 100 : Math.max(0, Math.min(100, Number(st.progress) || 0));
+    nodes.push(el("div", {
+      style: "height:6px;background:var(--border);border-radius:3px;overflow:hidden;margin-top:10px",
+    }, [
+      el("div", {
+        style: "height:100%;background:var(--accent);border-radius:3px;transition:width .2s;width:" + pct + "%",
+      }),
+    ]));
+  }
+  if (status) nodes.push(el("div", { class: "field-hint", text: status }));
   if (info && info.available && info.notes) {
     nodes.push(el("div", {
       class: "field-hint",

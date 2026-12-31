@@ -10,13 +10,7 @@ extension SidebarItem {
         case .paused: return .orange
         case .completed: return .green
         case .failed: return .red
-        case .video: return .blue
-        case .music: return .pink
-        case .pictures: return .orange
-        case .archives: return .purple
-        case .documents: return .teal
-        case .software: return .indigo
-        case .other: return .gray
+        case .category(let id): return categoryTint(id)
         case .history: return .secondary
         case .schedule: return .orange
         case .settings: return .secondary
@@ -32,7 +26,11 @@ func categoryTint(_ category: String) -> Color {
     case "archives": return .purple
     case "documents": return .teal
     case "software": return .indigo
-    default: return .gray
+    case "other": return .gray
+    default:
+        let palette: [Color] = [.mint, .cyan, .indigo, .brown, .yellow, .purple]
+        let scalar = category.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % 997 }
+        return palette[scalar % palette.count]
     }
 }
 

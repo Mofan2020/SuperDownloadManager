@@ -282,3 +282,58 @@ class TestBridgeWiring:
         assert applied == [tmp_path / MAC_ZIP]
         assert quit_called == [True]
         assert bridge.get_update_state()["stage"] == "restarting"
+
+    def test_update_progress_emits_state_and_restarting_events(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from sdm.gui.bridge import GuiBridge
+
+        class RecordingBridge(GuiBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.events: list[tuple[str, object]] = []
+
+            def _emit_event(self, kind: str, payload: object = None) -> None:
+                self.events.append((kind, payload))
+
+        bridge = RecordingBridge()
+        info = updater.UpdateInfo(
+            tag="v2.5.2",
+            version="2.5.2",
+            prerelease=True,
+            notes="",
+            html_url="",
+            published_at="",
+            asset_name=MAC_ZIP,
+            asset_url="",
+            asset_size=0,
+            sha256_url=None,
+        )
+
+        def fake_download(_info, _staging, **kwargs):
+            progress = kwargs.get("progress")
+            if progress is not None:
+                progress(40, 100)
+                progress(75, 100)
+            return tmp_path / MAC_ZIP
+
+        monkeypatch.setattr(updater, "check_for_update", lambda *a, **k: info)
+        monkeypatch.setattr(updater, "download_update", fake_download)
+        monkeypatch.setattr(updater, "apply_update", lambda *a, **k: None)
+        bridge.on_quit = lambda: None
+
+        assert bridge.start_update()["ok"] is True
+        assert bridge._update_thread is not None
+        bridge._update_thread.join(timeout=5)
+
+        states = [payload for kind, payload in bridge.events if kind == "update_state"]
+        stages = [payload.get("stage") for payload in states if isinstance(payload, dict)]
+        assert "downloading" in stages and "installing" in stages and "restarting" in stages
+        progresses = [
+            payload.get("progress")
+            for payload in states
+            if isinstance(payload, dict) and payload.get("stage") == "downloading"
+        ]
+        assert 40.0 in progresses and 75.0 in progresses
+        assert any(kind == "restarting" for kind, _ in bridge.events)
+        assert sum(1 for kind, _ in bridge.events if kind == "restarting") == 1

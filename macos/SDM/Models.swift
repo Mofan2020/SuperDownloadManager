@@ -21,6 +21,14 @@ func doubleVal(_ v: Any?) -> Double {
     return 0
 }
 
+func optionalDouble(_ v: Any?) -> Double? {
+    if v == nil || v is NSNull { return nil }
+    if let n = v as? NSNumber { return n.doubleValue }
+    if let d = v as? Double { return d }
+    if let s = v as? String { return Double(s) }
+    return nil
+}
+
 func boolVal(_ v: Any?) -> Bool {
     if let b = v as? Bool { return b }
     if let n = v as? NSNumber { return n.boolValue }
@@ -153,6 +161,28 @@ struct RecentItem: Identifiable {
     var finishedAt: Double = 0
 }
 
+struct CategoryDef: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var folder: String
+    var extensions: [String]
+    var builtin: Bool
+
+    init?(dict: [String: Any]) {
+        let cid = stringVal(dict["id"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty else { return nil }
+        id = cid
+        name = stringVal(dict["name"])
+        folder = stringVal(dict["folder"])
+        extensions = (dict["extensions"] as? [Any] ?? []).map { stringVal($0) }.filter { !$0.isEmpty }
+        builtin = boolVal(dict["builtin"])
+    }
+
+    var extensionText: String {
+        extensions.isEmpty ? "未指定扩展名" : extensions.joined(separator: "、")
+    }
+}
+
 struct CategoryStat: Identifiable {
     let id: String
     var count: Int = 0
@@ -254,22 +284,59 @@ struct ClipboardCandidate {
 
 struct TaskChunk: Identifiable {
     let id: Int
+    var start: Int = 0
+    var end: Int = 0
     var doneBytes: Int = 0
     var length: Int = 0
     var state: String = ""
     var speed: Double = 0
+    var elapsedSeconds: Double?
+    var idleSeconds: Double?
 
     init?(index: Int, dict: [String: Any]) {
-        id = index
+        id = intVal(dict["id"]) != 0 || (dict["id"] is NSNumber) ? intVal(dict["id"]) : index
+        start = intVal(dict["start"])
+        end = intVal(dict["end"])
         doneBytes = intVal(dict["done_bytes"] ?? dict["bytes_done"] ?? dict["done"])
-        length = intVal(dict["length"] ?? dict["total_bytes"] ?? dict["size"])
+        let parsedLength = intVal(dict["length"] ?? dict["total_bytes"] ?? dict["size"])
+        length = parsedLength > 0 ? parsedLength : max(0, end - start)
         state = stringVal(dict["state"] ?? dict["status"])
         speed = doubleVal(dict["speed"] ?? dict["speed_bytes_per_sec"])
+        elapsedSeconds = optionalDouble(dict["elapsed_seconds"])
+        idleSeconds = optionalDouble(dict["idle_seconds"])
     }
 
     var fraction: Double {
         guard length > 0 else { return 0 }
         return min(1, max(0, Double(doneBytes) / Double(length)))
+    }
+
+    var statusText: String {
+        if length > 0 && doneBytes >= length { return "已完成" }
+        if doneBytes > 0 { return "下载中" }
+        return "排队中"
+    }
+
+    var statusKind: String {
+        if length > 0 && doneBytes >= length { return "done" }
+        if doneBytes > 0 { return "downloading" }
+        return "pending"
+    }
+
+    /// 下载中但距上次写入超过 15 秒：连接被掐或服务器卡住。
+    var isStalled: Bool {
+        statusKind == "downloading" && (idleSeconds ?? 0) > 15
+    }
+
+    /// 这个分片的平均速率 = 已下载字节 / 已花时间。
+    var rate: Double? {
+        guard let elapsed = elapsedSeconds, elapsed > 0, doneBytes > 0 else { return nil }
+        return Double(doneBytes) / elapsed
+    }
+
+    var rangeText: String {
+        if end > start { return "\(start) – \(end)" }
+        return "—"
     }
 }
 

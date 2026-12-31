@@ -74,7 +74,7 @@ struct TaskListView: View {
             if let id = model.selectedTaskID {
                 TaskDetailView(taskID: id)
                     .environmentObject(model)
-                    .inspectorColumnWidth(min: 300, ideal: 360, max: 460)
+                    .inspectorColumnWidth(min: 340, ideal: 380, max: 520)
             }
         }
     }
@@ -150,7 +150,7 @@ struct TaskListView: View {
         case .paused: return "没有已暂停的任务"
         case .completed: return "还没有完成的任务"
         case .failed: return "没有失败的任务"
-        case .video, .music, .pictures, .archives, .documents, .software, .other:
+        case .category:
             return "这个分类下还没有任务"
         default: return "还没有下载任务"
         }
@@ -164,7 +164,7 @@ struct TaskListView: View {
         case .paused: return "暂停的任务会出现在这里。"
         case .completed: return "完成的任务会出现在这里。"
         case .failed: return "失败的任务可以重试，或者替换成新的链接。"
-        case .video, .music, .pictures, .archives, .documents, .software, .other:
+        case .category:
             return "下载时会按文件类型自动归类，也可以在添加时手动选择分类。"
         default: return "点工具栏的 + 或者按 ⌘N 添加下载。"
         }
@@ -311,7 +311,7 @@ struct TaskDetailView: View {
                         text: task.stateText,
                         tint: taskStateTint(task.state, connecting: task.connecting)
                     )
-                    PillLabel(text: task.categoryText, tint: categoryTint(task.category))
+                    PillLabel(text: model.categoryName(task.category), tint: categoryTint(task.category))
                 }
             }
         }
@@ -414,7 +414,7 @@ struct TaskDetailView: View {
             Text("详情")
                 .font(.subheadline.weight(.semibold))
             infoRow("保存到", task.destination)
-            infoRow("分类", task.categoryText)
+            infoRow("分类", model.categoryName(task.category))
             infoRow("分片", "\(task.completedChunks) / \(task.chunkCount)")
             infoRow("连接数", "\(task.activeConnections)")
             if task.startedAt > 0 { infoRow("开始时间", formatTime(task.startedAt)) }
@@ -442,14 +442,22 @@ struct TaskDetailView: View {
     @ViewBuilder
     private var chunksCard: some View {
         let chunks = detail?.chunks ?? []
-        if !chunks.isEmpty {
+        let currentTask = task
+        if !chunks.isEmpty || currentTask != nil {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("分片")
+                HStack(spacing: 6) {
+                    Text("线程详情")
                         .font(.subheadline.weight(.semibold))
-                    Text("\(chunks.count) 个")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if !chunks.isEmpty {
+                        Text("\(chunks.count) 个分片")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let task, task.activeConnections > 0 {
+                        Text("· \(task.activeConnections) 条连接")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     if model.loadingDetail == taskID {
                         ProgressView().controlSize(.small)
@@ -459,32 +467,88 @@ struct TaskDetailView: View {
                             .font(.caption)
                     }
                 }
-                VStack(spacing: 5) {
-                    ForEach(chunks.prefix(64)) { chunk in
-                        HStack(spacing: 8) {
-                            Text("#\(chunk.id + 1)")
-                                .font(.caption2)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, alignment: .leading)
-                            ProgressView(value: chunk.fraction)
-                                .progressViewStyle(.linear)
-                            Text(formatSize(chunk.doneBytes))
-                                .font(.caption2)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 58, alignment: .trailing)
+                if chunks.isEmpty {
+                    Text(currentTask != nil ? "当前没有可显示的分片明细" : "暂无分片明细")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("块").frame(width: 34, alignment: .leading)
+                            Text("状态").frame(width: 62, alignment: .leading)
+                            Text("已下载 / 分片大小").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("耗时").frame(width: 52, alignment: .trailing)
+                            Text("速率").frame(width: 66, alignment: .trailing)
                         }
-                    }
-                }
-                if chunks.count > 64 {
-                    Text("只显示前 64 个分片，共 \(chunks.count) 个。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        Divider()
+                        ForEach(chunks) { chunk in
+                            chunkRow(chunk)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .sdmCard(padding: 14)
         }
+    }
+
+    private func chunkRow(_ chunk: TaskChunk) -> some View {
+        HStack(spacing: 6) {
+            Text("#\(chunk.id + 1)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .leading)
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(chunkTint(chunk))
+                    .frame(width: 6, height: 6)
+                Text(chunk.isStalled ? "卡住" : chunk.statusText)
+                    .font(.caption2)
+                    .foregroundStyle(chunk.isStalled ? Color.red : Color.primary)
+                    .lineLimit(1)
+            }
+            .frame(width: 62, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                ProgressView(value: chunk.fraction)
+                    .progressViewStyle(.linear)
+                Text("\(formatSize(chunk.doneBytes)) / \(formatSize(chunk.length))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(chunk.elapsedSeconds.map { formatChunkElapsed($0) } ?? "—")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .trailing)
+            Text(chunk.rate.map { formatRate($0) } ?? "—")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 66, alignment: .trailing)
+        }
+        .padding(.vertical, 3)
+        .padding(.horizontal, 4)
+        .background(
+            chunk.isStalled ? Color.red.opacity(0.08) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+        )
+        .help("分片 #\(chunk.id + 1) · 字节范围 \(chunk.rangeText) · \(chunk.statusText)")
+    }
+
+    private func chunkTint(_ chunk: TaskChunk) -> Color {
+        if chunk.isStalled { return .red }
+        switch chunk.statusKind {
+        case "done": return .green
+        case "downloading": return .blue
+        default: return .gray
+        }
+    }
+
+    private func formatChunkElapsed(_ seconds: Double) -> String {
+        if seconds < 60 { return String(format: "%.1fs", seconds) }
+        let total = Int(seconds.rounded())
+        return "\(total / 60)m \(total % 60)s"
     }
 }

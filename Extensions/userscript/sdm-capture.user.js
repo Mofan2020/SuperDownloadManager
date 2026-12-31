@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SDM 下载接管 (Super Download Manager)
 // @namespace    https://github.com/Mofan2020/SuperDownloadManager
-// @version      1.0.0
+// @version      1.0.1
 // @description  把网页上的文件链接、音视频和附件响应交给 Super Download Manager 下载，不用安装浏览器扩展。
 // @author       Skyc8266
 // @match        *://*/*
@@ -17,17 +17,29 @@
 // @noframes
 // ==/UserScript==
 
-// 这个脚本由 SDM 随包分发。SDM 的「保存脚本文件」会把它里面的
-// __SDM_PAIR_TOKEN__ 换成当前配对令牌，装进油猴管理器就已经配好对；
-// 手工安装的话，从 SDM 设置页「浏览器接管」复制令牌，点油猴菜单里
-// 的「设置 SDM 配对令牌」粘一次即可。
+// 这个脚本由 SDM 随包分发。SDM 的「复制脚本」/「保存脚本文件」会把脚本
+// 顶部的配对令牌占位符换成当前配对令牌，装进油猴管理器就已经配好对。
+//
+// 手工安装（例如从文件复制粘贴到油猴）时，填写配对令牌有两种方式：
+//   1. 直接改下面【用户配置】里的 SDM_PAIR_TOKEN，把配对令牌粘贴进引号；
+//   2. 点油猴菜单里的「设置 SDM 配对令牌」输入一次。
+// 配对令牌在 SDM 设置页「浏览器接管」里复制。
 
 (function () {
   "use strict";
 
-  const INJECTED_TOKEN = "__SDM_PAIR_TOKEN__";
-  const DEFAULT_PORT = 7955;
-  const LOOKUP_PLACEHOLDER = "__SDM_PAIR_TOKEN__";
+  // ======================== 用户配置 ========================
+  // 【必填】SDM 设置页「浏览器接管」里的配对令牌，粘贴到下面引号中间。
+  // 通过 SDM 的「复制脚本」或「保存脚本文件」导出的脚本会自动填好这一行。
+  const SDM_PAIR_TOKEN = "__SDM_PAIR_TOKEN__";
+
+  // 【可选】SDM dispatch 服务端口，默认 7955，一般不用改。
+  const SDM_PORT = 7955;
+  // ==========================================================
+
+  const INJECTED_TOKEN = SDM_PAIR_TOKEN;
+  const DEFAULT_PORT = SDM_PORT;
+  const LOOKUP_PLACEHOLDER = "__SDM_" + "PAIR_TOKEN__";
   const DOWNLOAD_EXT =
     /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|dmg|pkg|iso|exe|msi|apk|deb|rpm|pdf|docx?|xlsx?|pptx?|epub|torrent|mp4|mkv|webm|mov|avi|flv|m4v|mp3|flac|wav|ogg|m4a|opus|aac)$/i;
   const SNIFF_TYPES =
@@ -42,7 +54,7 @@
         sent: "✓ 已交给 SDM",
         failed: "✗ SDM 没收到",
         noToken:
-          "还没有配对令牌。在 SDM 设置页「浏览器接管」里复制令牌，再点油猴菜单里的「设置 SDM 配对令牌」。",
+          "还没有配对令牌。请先点「确定」把 SDM 设置页「浏览器接管」里的配对令牌粘贴进来；也可以取消后点油猴菜单「设置 SDM 配对令牌」，或直接修改脚本顶部的 SDM_PAIR_TOKEN。",
         tokenPrompt: "粘贴 SDM 设置页「浏览器接管」里的配对令牌：",
         appOffline: "SDM 没有在运行（连不上本机 7955）。先打开 SDM 再试。",
         menuToken: "设置 SDM 配对令牌",
@@ -63,7 +75,7 @@
         sent: "✓ Sent to SDM",
         failed: "✗ SDM did not accept it",
         noToken:
-          "No pairing token yet. Copy it from SDM Settings → Browser capture, then use the userscript menu → Set SDM pairing token.",
+          "No pairing token yet. Click OK and paste the token from SDM Settings → Browser capture; or cancel and use the userscript menu → Set SDM pairing token, or edit SDM_PAIR_TOKEN at the top of the script.",
         tokenPrompt: "Paste the pairing token from SDM Settings → Browser capture:",
         appOffline: "SDM is not running (cannot reach local port 7955). Open SDM and try again.",
         menuToken: "Set SDM pairing token",
@@ -183,7 +195,7 @@
   }
 
   async function sendToSdm(payload) {
-    const token = getToken();
+    const token = ensureToken();
     if (!token) {
       showToast(L.noToken);
       return { ok: false, error: "no_token" };

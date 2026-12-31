@@ -1,13 +1,21 @@
 """下载分类与 URL 启发式。
 
-对应 Swift 版 Engine/FileURLHeuristic.swift 与 App/MainWindow/TaskSummary.swift
-里的 DownloadCategory。两处扩展名表必须保持一致——加新分类时三处一起改。
+分类定义（名称、文件夹、扩展名）可以在设置里修改并持久化到
+`config_dir()/categories.json`；默认七个内置分类与早期版本一致。
+`category_for_*` 默认返回 `DownloadCategory` 枚举，自定义分类返回
+一个带 `.value` / `.folder_name` 的轻量对象，调用方两种都能用。
 """
 
 from __future__ import annotations
 
 import enum
+import threading
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
+
+from .. import category_store, paths
+from ..category_store import CategoryDef, CategoryStore, default_categories
 
 
 class DownloadCategory(enum.Enum):
@@ -21,15 +29,10 @@ class DownloadCategory(enum.Enum):
 
     @property
     def folder_name(self) -> str:
-        return {
-            DownloadCategory.VIDEO: "Video",
-            DownloadCategory.MUSIC: "Music",
-            DownloadCategory.PICTURES: "Pictures",
-            DownloadCategory.ARCHIVES: "Archives",
-            DownloadCategory.DOCUMENTS: "Documents",
-            DownloadCategory.SOFTWARE: "Software",
-            DownloadCategory.OTHER: "Other",
-        }[self]
+        folder = _folder_for_id(self.value)
+        if folder:
+            return folder
+        return _DEFAULT_FOLDERS[self.value]
 
     @property
     def icon(self) -> str:
@@ -56,53 +59,145 @@ class DownloadCategory(enum.Enum):
         }[self]
 
 
-_EXTENSION_MAP: dict[str, DownloadCategory] = {
-    # 视频
-    "mp4": DownloadCategory.VIDEO, "mov": DownloadCategory.VIDEO,
-    "mkv": DownloadCategory.VIDEO, "webm": DownloadCategory.VIDEO,
-    "avi": DownloadCategory.VIDEO, "flv": DownloadCategory.VIDEO,
-    "m4v": DownloadCategory.VIDEO, "wmv": DownloadCategory.VIDEO,
-    "ts": DownloadCategory.VIDEO,
-    # 音乐
-    "mp3": DownloadCategory.MUSIC, "flac": DownloadCategory.MUSIC,
-    "wav": DownloadCategory.MUSIC, "aac": DownloadCategory.MUSIC,
-    "ogg": DownloadCategory.MUSIC, "m4a": DownloadCategory.MUSIC,
-    "opus": DownloadCategory.MUSIC,
-    # 图片
-    "jpg": DownloadCategory.PICTURES, "jpeg": DownloadCategory.PICTURES,
-    "png": DownloadCategory.PICTURES, "gif": DownloadCategory.PICTURES,
-    "webp": DownloadCategory.PICTURES, "heic": DownloadCategory.PICTURES,
-    "svg": DownloadCategory.PICTURES, "bmp": DownloadCategory.PICTURES,
-    "tiff": DownloadCategory.PICTURES,
-    # 压缩包
-    "zip": DownloadCategory.ARCHIVES, "7z": DownloadCategory.ARCHIVES,
-    "rar": DownloadCategory.ARCHIVES, "tar": DownloadCategory.ARCHIVES,
-    "gz": DownloadCategory.ARCHIVES, "bz2": DownloadCategory.ARCHIVES,
-    "xz": DownloadCategory.ARCHIVES, "iso": DownloadCategory.ARCHIVES,
-    "tgz": DownloadCategory.ARCHIVES, "tbz2": DownloadCategory.ARCHIVES,
-    "txz": DownloadCategory.ARCHIVES,
-    # 文档
-    "pdf": DownloadCategory.DOCUMENTS, "doc": DownloadCategory.DOCUMENTS,
-    "docx": DownloadCategory.DOCUMENTS, "xls": DownloadCategory.DOCUMENTS,
-    "xlsx": DownloadCategory.DOCUMENTS, "ppt": DownloadCategory.DOCUMENTS,
-    "pptx": DownloadCategory.DOCUMENTS, "txt": DownloadCategory.DOCUMENTS,
-    "md": DownloadCategory.DOCUMENTS, "epub": DownloadCategory.DOCUMENTS,
-    "mobi": DownloadCategory.DOCUMENTS, "rtf": DownloadCategory.DOCUMENTS,
-    "csv": DownloadCategory.DOCUMENTS,
-    # 软件
-    "exe": DownloadCategory.SOFTWARE, "msi": DownloadCategory.SOFTWARE,
-    "deb": DownloadCategory.SOFTWARE, "rpm": DownloadCategory.SOFTWARE,
-    "apk": DownloadCategory.SOFTWARE, "app": DownloadCategory.SOFTWARE,
-    "dmg": DownloadCategory.SOFTWARE, "pkg": DownloadCategory.SOFTWARE,
+class DynamicCategory:
+    """非内置分类的轻量引用：只需要 `.value` 和 `.folder_name`。"""
+
+    __slots__ = ("folder_name", "value")
+
+    def __init__(self, value: str, folder_name: str) -> None:
+        self.value = value
+        self.folder_name = folder_name
+
+    @property
+    def icon(self) -> str:
+        return "folder"
+
+    @property
+    def tint(self) -> str:
+        return "#64748b"
+
+    def __repr__(self) -> str:
+        return f"DynamicCategory({self.value!r}, {self.folder_name!r})"
+
+
+_BUILTIN_VALUES = frozenset(item.value for item in DownloadCategory)
+_DEFAULT_FOLDERS = {
+    "video": "Video",
+    "music": "Music",
+    "pictures": "Pictures",
+    "archives": "Archives",
+    "documents": "Documents",
+    "software": "Software",
+    "other": "Other",
+}
+
+_cache_lock = threading.Lock()
+_cache: dict[str, Any] = {
+    "key": None,
+    "items": [],
+    "by_id": {},
+    "ext_map": {},
 }
 
 
-def category_for_extension(ext: str) -> DownloadCategory | None:
+def _cache_key() -> tuple[str, int, int, int, int]:
+    path: Path = paths.categories_path()
+    try:
+        stat = path.stat()
+        return (
+            str(path),
+            stat.st_mtime_ns,
+            stat.st_size,
+            getattr(stat, "st_ino", 0),
+            category_store.revision(),
+        )
+    except OSError:
+        return (str(path), 0, 0, 0, category_store.revision())
+
+
+def _state() -> dict[str, Any]:
+    key = _cache_key()
+    with _cache_lock:
+        if _cache["key"] == key:
+            return _cache
+    path = Path(key[0])
+    if key[1] == 0 and not path.exists():
+        items = default_categories()
+    else:
+        items = CategoryStore(path).load()
+    by_id = {item.id: item for item in items}
+    ext_map: dict[str, CategoryDef] = {}
+    for item in items:
+        for ext in item.extensions:
+            ext_map.setdefault(ext, item)
+    with _cache_lock:
+        _cache["key"] = key
+        _cache["items"] = items
+        _cache["by_id"] = by_id
+        _cache["ext_map"] = ext_map
+        return _cache
+
+
+def _ref_for_item(item: CategoryDef) -> DownloadCategory | DynamicCategory:
+    if item.id in _BUILTIN_VALUES:
+        return DownloadCategory(item.id)
+    return DynamicCategory(item.id, item.folder)
+
+
+def _folder_for_id(cid: str) -> str | None:
+    item = _state()["by_id"].get(cid)
+    if item is not None:
+        return item.folder
+    return None
+
+
+def active_categories() -> list[CategoryDef]:
+    """当前生效的分类定义（按显示顺序）。"""
+    return list(_state()["items"])
+
+
+def active_category_ids() -> list[str]:
+    return [item.id for item in _state()["items"]]
+
+
+def resolve_category_ref(name: str | None) -> DownloadCategory | DynamicCategory | None:
+    """把分类 id 或扩展名解析成分类引用；认不出来的返回 None。"""
+    value = (name or "").strip().lower()
+    if not value:
+        return None
+    state = _state()
+    item = state["by_id"].get(value)
+    if item is not None:
+        return _ref_for_item(item)
+    item = state["ext_map"].get(value.lstrip("."))
+    if item is not None:
+        return _ref_for_item(item)
+    return None
+
+
+def resolve_category_id(name: str | None) -> str | None:
+    """只接受真正的分类 id（不接受扩展名）；未知值返回 None。"""
+    value = (name or "").strip().lower()
+    if not value:
+        return None
+    item = _state()["by_id"].get(value)
+    return item.id if item is not None else None
+
+
+def folder_for_id(cid: str, default: str | None = None) -> str:
+    item = _state()["by_id"].get((cid or "").strip().lower())
+    if item is not None:
+        return item.folder
+    return default or _DEFAULT_FOLDERS.get(cid, cid or "Other")
+
+
+def category_for_extension(ext: str) -> DownloadCategory | DynamicCategory | None:
     """按扩展名判断分类。未知扩展名返回 None。"""
-    return _EXTENSION_MAP.get(ext.lower().lstrip("."))
+    item = _state()["ext_map"].get((ext or "").strip().lower().lstrip("."))
+    return _ref_for_item(item) if item is not None else None
 
 
-def category_for_filename(name: str) -> DownloadCategory | None:
+def category_for_filename(name: str) -> DownloadCategory | DynamicCategory | None:
     """按**文件名**判断分类（认扩展名）。
 
     为什么不能只看 URL：CDN 的路径常常没有扩展名
@@ -122,20 +217,31 @@ def category_for_filename(name: str) -> DownloadCategory | None:
     return category_for_extension(ext)
 
 
-def category_from_url(url: str) -> DownloadCategory:
-    """按 URL 路径扩展名判断分类，判不出来归 Other。"""
+def _fallback_ref() -> DownloadCategory | DynamicCategory:
+    state = _state()
+    item = state["by_id"].get("other")
+    if item is None:
+        items = state["items"]
+        item = items[0] if items else None
+    if item is not None:
+        return _ref_for_item(item)
+    return DownloadCategory.OTHER
+
+
+def category_from_url(url: str) -> DownloadCategory | DynamicCategory:
+    """按 URL 路径扩展名判断分类，判不出来归兜底分类。"""
     path = urlparse(url).path
     ext = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
     cat = category_for_extension(ext)
-    return cat or DownloadCategory.OTHER
+    return cat or _fallback_ref()
 
 
-def category_for_download(url: str, filename: str | None = None) -> DownloadCategory:
+def category_for_download(url: str, filename: str | None = None) -> DownloadCategory | DynamicCategory:
     """综合 URL 和真实文件名判分类。
 
     **真实文件名优先。** URL 是用户粘进来的地址，可能是无扩展名的
     CDN 路径；服务器给的文件名才是文件真正的类型。
-    先看文件名（认扩展名），看不了再退回 URL 猜，最后才「其他」。
+    先看文件名（认扩展名），看不了再退回 URL 猜，最后才兜底分类。
     """
     if filename:
         cat = category_for_filename(filename)
@@ -148,7 +254,7 @@ def is_likely_file_url(url: str) -> bool:
     """判断一个 URL 是不是「几乎肯定是文件」。
 
     规则刻意保守——宁可漏掉候选，也别每复制一条聊天里的链接
-    就弹一次下载确认。扩展名能映射到已知分类才算。
+    就弹一次下载确认。扩展名能映射到当前生效的分类才算。
     """
     path = urlparse(url).path
     name = path.rsplit("/", 1)[-1]

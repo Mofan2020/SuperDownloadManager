@@ -25,7 +25,13 @@ from pathlib import Path
 from typing import Any
 
 from .. import paths
-from ..engine.categories import DownloadCategory, category_from_url
+from ..engine.categories import (
+    DownloadCategory,
+    DynamicCategory,
+    active_category_ids,
+    category_from_url,
+    resolve_category_ref,
+)
 from ..engine.download_engine import DownloadEngine, StartSpec, TaskState
 from ..engine.speed_display import format_size
 from ..history_store import HistoryStore
@@ -49,29 +55,16 @@ log = get_logger()
 _ACTIVE_STATE_NAMES = frozenset({"queued", "downloading"})
 
 
-def _resolve_category(name: str) -> DownloadCategory | None:
+def _resolve_category(name: str) -> DownloadCategory | DynamicCategory | None:
     """把一个字符串解析成分类。
 
     两种输入都认：
-    - 分类名：`"video"` / `"music"` / `"archives"` …
+    - 分类 id：`"video"` / `"music"` / 自定义分类的 `custom-xxxx` …
     - 扩展名：`"mp4"` / `"mp3"` / `"zip"` …
 
     都认不出来的返回 None（调用方决定回退到按 URL 猜）。
     """
-    value = (name or "").strip().lower()
-    if not value:
-        return None
-
-    # 分类名
-    try:
-        return DownloadCategory(value)
-    except ValueError:
-        pass
-
-    # 扩展名（去掉前导点，"mp4" 和 ".mp4" 都行）
-    from ..engine.categories import category_for_extension
-
-    return category_for_extension(value.lstrip("."))
+    return resolve_category_ref(name)
 
 
 # pywebview 只在 GUI 环境可用，延迟导入让非 GUI 环境也能 import 本模块。
@@ -493,7 +486,7 @@ class GuiBridge:
             "tasks": [t.to_dict() for t in self.engine.snapshot()],
             "settings": self.get_settings(),
             "languages": available_languages(),
-            "categories": [c.value for c in DownloadCategory],
+            "categories": active_category_ids(),
         }
 
     def _on_schedule_fire(self, item) -> None:
@@ -571,6 +564,9 @@ class GuiBridge:
         with self._lock:
             previous_stage = self._update_state.get("stage")
             self._update_state = {**self._update_state, **fields}
+            snapshot = dict(self._update_state)
+        # 每个阶段/进度变化都广播，否则 GUI 只能自己轮询，点击后像没反应。
+        self._emit_event("update_state", snapshot)
         if fields.get("stage") == "restarting" and previous_stage != "restarting":
             # 新版本已经就位。客户端收到这个事件后自己退出——
             # GUI 在另一个进程里，后端没法替它关窗口。
@@ -1402,13 +1398,10 @@ class GuiBridge:
                 cat = category_from_url(url)
                 return {"ok": True, "path": str(base / cat.folder_name)}
             return {"ok": True, "path": str(base)}
-        try:
-            from ..engine.categories import DownloadCategory
-
-            cat = DownloadCategory(value)
-        except ValueError:
+        resolved = _resolve_category(value)
+        if resolved is None:
             return {"ok": True, "path": str(base)}
-        return {"ok": True, "path": str(base / cat.folder_name)}
+        return {"ok": True, "path": str(base / resolved.folder_name)}
 
     def sync_open_at_login(self) -> dict:
         """启动时同步开机自启状态。
@@ -1570,6 +1563,36 @@ class GuiBridge:
     def clear_site_rules(self) -> dict:
         self.site_rules.clear_all()
         return {"ok": True, "rules": []}
+
+    # -- 下载分类 ----------------------------------------------------
+
+    def get_categories(self) -> list[dict]:
+        from ..category_store import CategoryStore
+
+        return CategoryStore().list_dicts()
+
+    def save_category(self, category: dict) -> dict:
+        from ..category_store import CategoryStore
+
+        result = CategoryStore().upsert(category)
+        if result.get("ok"):
+            self._emit_event("categories_updated", self.get_categories())
+        return result
+
+    def delete_category(self, category_id: str) -> dict:
+        from ..category_store import CategoryStore
+
+        result = CategoryStore().delete(category_id)
+        if result.get("ok"):
+            self._emit_event("categories_updated", self.get_categories())
+        return result
+
+    def restore_default_categories(self) -> dict:
+        from ..category_store import CategoryStore
+
+        result = CategoryStore().restore_defaults()
+        self._emit_event("categories_updated", self.get_categories())
+        return result
 
     # -- 计划任务 ----------------------------------------------------
 

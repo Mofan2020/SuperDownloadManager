@@ -97,6 +97,9 @@ struct SettingsView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                    if model.localeRestartPending {
+                        localeRestartBanner
+                    }
                     sectionContent
                 }
                 .padding(24)
@@ -110,6 +113,27 @@ struct SettingsView: View {
             await model.loadSchemaIfNeeded()
             await model.refreshSiteRules()
         }
+    }
+
+    private var localeRestartBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("语言设置已保存")
+                    .font(.system(size: 13, weight: .medium))
+                Text("重启应用后生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+        )
     }
 
     @ViewBuilder
@@ -256,7 +280,12 @@ struct SelectControl: View {
             set: { chosen in
                 guard let option = options.first(where: { normalized($0["value"]) == chosen }),
                       let value = option["value"] else { return }
-                Task { await model.saveSetting(fieldKey, value) }
+                Task {
+                    let ok = await model.saveSetting(fieldKey, value)
+                    if ok && fieldKey == "locale" {
+                        model.showToast("语言设置已保存，重启应用后生效", error: false)
+                    }
+                }
             }
         )) {
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
@@ -392,85 +421,273 @@ struct SliderControl: View {
 
 struct CategoriesSettingsView: View {
     @EnvironmentObject var model: AppModel
+    @State private var editorTarget: EditorTarget?
+    @State private var deleteTarget: CategoryDef?
+    @State private var showRestoreConfirm = false
+    @State private var actionError = ""
 
-    private struct CategoryRow: Identifiable {
-        let id: String
-        let title: String
-        let folder: String
-        let icon: String
-        let tint: Color
-        let extensions: String
+    private struct EditorTarget: Identifiable {
+        let id = UUID()
+        let category: CategoryDef?
     }
-
-    private let rows: [CategoryRow] = [
-        .init(id: "video", title: "视频", folder: "Video", icon: "film", tint: .blue,
-              extensions: "mp4、mov、mkv、webm、avi、flv、m4v、wmv、ts"),
-        .init(id: "music", title: "音乐", folder: "Music", icon: "music.note", tint: .pink,
-              extensions: "mp3、flac、wav、aac、ogg、m4a、opus"),
-        .init(id: "pictures", title: "图片", folder: "Pictures", icon: "photo", tint: .orange,
-              extensions: "jpg、jpeg、png、gif、webp、heic、svg、bmp、tiff"),
-        .init(id: "archives", title: "压缩包", folder: "Archives", icon: "archivebox", tint: .purple,
-              extensions: "zip、7z、rar、tar、gz、bz2、xz、iso、tgz、tbz2、txz"),
-        .init(id: "documents", title: "文档", folder: "Documents", icon: "doc.text", tint: .teal,
-              extensions: "pdf、doc、docx、xls、xlsx、ppt、pptx、txt、md、epub、mobi、rtf、csv"),
-        .init(id: "software", title: "软件", folder: "Software", icon: "shippingbox", tint: .indigo,
-              extensions: "exe、msi、deb、rpm、apk、app、dmg、pkg"),
-        .init(id: "other", title: "其他", folder: "Other", icon: "folder", tint: .gray,
-              extensions: "未命中以上类型的文件"),
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                IconBadge(systemName: "folder.badge.gearshape", tint: .accentColor, size: 32)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动分类")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("按文件扩展名把下载保存到对应的分类目录；关闭后全部保存到同一目录。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            if !actionError.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Text(actionError).font(.callout).foregroundStyle(.red)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 12)
-                Toggle("", isOn: Binding(
-                    get: { boolVal(model.settings["classify_enabled"]) },
-                    set: { value in Task { await model.saveSetting("classify_enabled", value) } }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(.accentColor)
+                .padding(10)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            autoClassifyCard
+
+            HStack(spacing: 8) {
+                Text("分类规则")
+                    .font(.headline)
+                Text("\(model.categories.count) 个")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("恢复默认") { showRestoreConfirm = true }
+                    .controlSize(.small)
+                Button("添加分类") {
+                    editorTarget = EditorTarget(category: nil)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                if model.categories.isEmpty {
+                    ProgressView("读取分类…")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 18)
+                } else {
+                    ForEach(Array(model.categories.enumerated()), id: \.element.id) { idx, category in
+                        categoryRow(category)
+                        if idx < model.categories.count - 1 {
+                            Divider()
+                        }
+                    }
+                }
             }
             .sdmCard(padding: 14)
 
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
-                    HStack(spacing: 12) {
-                        IconBadge(systemName: row.icon, tint: row.tint, size: 32)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(row.title)
-                                    .font(.system(size: 13, weight: .medium))
-                                Text(row.folder)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
-                            }
-                            Text(row.extensions)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 10)
-                    if idx < rows.count - 1 {
-                        Divider()
-                    }
+            Text("名称、目标文件夹与扩展名都可以修改，内置分类也一样。扩展名相同的文件按列表顺序归类；「其他」是未匹配文件的兜底分类，不能删除。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .task {
+            if model.categories.isEmpty { await model.refreshCategories() }
+        }
+        .sheet(item: $editorTarget) { target in
+            CategoryEditorView(category: target.category)
+                .environmentObject(model)
+        }
+        .confirmationDialog(
+            "删除分类「\(deleteTarget?.name ?? "")」？",
+            isPresented: Binding(
+                get: { deleteTarget != nil },
+                set: { if !$0 { deleteTarget = nil } }
+            ),
+            presenting: deleteTarget
+        ) { target in
+            Button("删除", role: .destructive) {
+                Task {
+                    let (ok, message) = await model.deleteCategory(target.id)
+                    actionError = ok ? "" : message
                 }
             }
-            .sdmCard(padding: 14)
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("已经下载的文件不会被删除；之后的新下载不会再归入这个分类。")
+        }
+        .confirmationDialog(
+            "恢复默认分类？",
+            isPresented: $showRestoreConfirm
+        ) {
+            Button("恢复默认", role: .destructive) {
+                Task {
+                    let ok = await model.restoreDefaultCategories()
+                    actionError = ok ? "" : "恢复默认分类失败"
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会还原内置分类的名称、文件夹与扩展名，并删除自己添加的分类。")
+        }
+    }
+
+    private var autoClassifyCard: some View {
+        HStack(spacing: 12) {
+            IconBadge(systemName: "folder.badge.gearshape", tint: .accentColor, size: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("自动分类")
+                    .font(.system(size: 13, weight: .medium))
+                Text("按文件扩展名把下载保存到对应的分类目录；关闭后全部保存到同一目录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            Toggle("", isOn: Binding(
+                get: { boolVal(model.settings["classify_enabled"]) },
+                set: { value in Task { await model.saveSetting("classify_enabled", value) } }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .tint(.accentColor)
+        }
+        .sdmCard(padding: 14)
+    }
+
+    private func categoryRow(_ category: CategoryDef) -> some View {
+        HStack(spacing: 12) {
+            IconBadge(systemName: model.categoryIconName(category.id), tint: categoryTint(category.id), size: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(category.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    Text(category.folder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
+                    Text(category.builtin ? "内置" : "自定义")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(category.builtin ? Color.secondary : Color.accentColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (category.builtin ? Color.secondary : Color.accentColor).opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                }
+                Text(category.extensionText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("编辑") {
+                editorTarget = EditorTarget(category: category)
+            }
+            .controlSize(.small)
+            Button("删除", role: .destructive) {
+                deleteTarget = category
+            }
+            .controlSize(.small)
+            .disabled(category.id == "other")
+            .help(category.id == "other" ? "「其他」是兜底分类，不能删除" : "删除这个分类")
+        }
+        .padding(.vertical, 10)
+    }
+}
+
+struct CategoryEditorView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let category: CategoryDef?
+
+    @State private var name: String
+    @State private var folder: String
+    @State private var extensionsText: String
+    @State private var errorText = ""
+    @State private var saving = false
+
+    init(category: CategoryDef?) {
+        self.category = category
+        _name = State(initialValue: category?.name ?? "")
+        _folder = State(initialValue: category?.folder ?? "")
+        _extensionsText = State(initialValue: (category?.extensions ?? []).joined(separator: " "))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(category == nil ? "添加分类" : "编辑分类")
+                .font(.title3.weight(.semibold))
+            if let category {
+                Text(category.builtin ? "内置分类也可以修改名称、目标文件夹与扩展名。" : "自定义分类")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            FormRow(label: "名称") {
+                TextField("例如：电子书", text: $name)
+                    .textFieldStyle(.roundedBorder)
+            }
+            FormRow(label: "文件夹") {
+                TextField("例如：Ebooks", text: $folder)
+                    .textFieldStyle(.roundedBorder)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("扩展名")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("用空格或逗号分隔：epub mobi azw3", text: $extensionsText)
+                    .textFieldStyle(.roundedBorder)
+                Text("扩展名已被别的分类占用时会拒绝保存；留空则不按扩展名自动归入这个分类。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !errorText.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(errorText)
+                }
+                .font(.callout)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(saving ? "保存中…" : "保存") { save() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(saving)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorText = "分类名称不能为空"
+            return
+        }
+        guard !trimmedFolder.isEmpty else {
+            errorText = "文件夹名不能为空"
+            return
+        }
+        var payload: [String: Any] = [
+            "name": trimmedName,
+            "folder": trimmedFolder,
+            "extensions": extensionsText,
+        ]
+        if let category { payload["id"] = category.id }
+        saving = true
+        errorText = ""
+        Task {
+            let (ok, message) = await model.saveCategory(payload)
+            saving = false
+            if ok {
+                dismiss()
+            } else {
+                errorText = message
+            }
         }
     }
 }
@@ -603,9 +820,10 @@ struct BrowserCaptureSettingsView: View {
                 }
                 Spacer()
             }
-            Text("把脚本装进油猴管理器即可接管下载，脚本里已经填入当前配对令牌。")
+            Text("把脚本装进油猴管理器即可接管下载。脚本开头的 SDM_PAIR_TOKEN 已填入当前配对令牌；手工粘贴的脚本可以在脚本顶部修改这一行，或用油猴菜单「设置 SDM 配对令牌」。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button("复制脚本") {
                     copyToPasteboard(stringVal(model.userscript["script"]))
@@ -652,6 +870,21 @@ struct AboutSettingsView: View {
     @State private var checking = false
     @State private var latest: [String: Any] = [:]
 
+    private var stage: String { stringVal(model.updateState["stage"]) }
+    private var isBusy: Bool {
+        ["checking", "downloading", "download", "extracting", "unzipping", "installing", "restarting"].contains(stage)
+    }
+    private var isUpdating: Bool {
+        ["downloading", "download", "extracting", "unzipping", "installing", "restarting"].contains(stage)
+    }
+    private var latestVersion: String {
+        let fromState = stringVal(model.updateState["version"])
+        if !fromState.isEmpty { return fromState }
+        let fromLatest = stringVal(latest["latest"])
+        if !fromLatest.isEmpty { return fromLatest }
+        return stringVal(latest["tag"])
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 14) {
@@ -676,11 +909,11 @@ struct AboutSettingsView: View {
                     } label: {
                         Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
                     }
-                    .disabled(checking)
+                    .disabled(checking || isBusy)
                     if checking { ProgressView().controlSize(.small) }
-                    if boolVal(latest["available"]) {
+                    if boolVal(latest["available"]) && !isUpdating {
                         Button {
-                            Task { _ = await model.callDict("start_update") }
+                            Task { _ = await model.startUpdate() }
                         } label: {
                             Label("下载并安装更新", systemImage: "arrow.down.circle.fill")
                         }
@@ -688,8 +921,8 @@ struct AboutSettingsView: View {
                     }
                     Spacer()
                 }
-                if let latestVersion = latest["latest"] as? String, boolVal(latest["available"]) {
-                    Text("发现新版本：\(latestVersion)")
+                if let latestVersionText = latest["latest"] as? String, boolVal(latest["available"]) {
+                    Text("发现新版本：\(latestVersionText)")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -700,42 +933,96 @@ struct AboutSettingsView: View {
                         .lineLimit(8)
                         .textSelection(.enabled)
                 }
-                updateStateView
+                updateStateCard
             }
             .sdmCard(padding: 18)
+        }
+        .task {
+            await model.refreshUpdateState()
         }
     }
 
     @ViewBuilder
-    private var updateStateView: some View {
-        let stage = stringVal(model.updateState["stage"])
+    private var updateStateCard: some View {
         if !stage.isEmpty && stage != "idle" {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("更新状态：\(stageText(stage))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                let progress = doubleVal(model.updateState["progress"])
-                if progress > 0 && progress < 1 {
-                    ProgressView(value: progress)
+            let progress = min(100, max(0, doubleVal(model.updateState["progress"])))
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView().controlSize(.small)
+                    } else if stage == "error" {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    } else if stage == "up_to_date" || stage == "done" {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                    Text(stageTitle(stage))
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    if stage == "downloading" || stage == "download" {
+                        Text("\(Int(progress.rounded()))%")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if let error = model.updateState["error"] as? String, !error.isEmpty {
-                    Text(error).font(.caption).foregroundStyle(.red)
+                if stage == "downloading" || stage == "download" || stage == "installing" {
+                    ProgressView(value: stage == "installing" ? 100 : progress, total: 100)
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                }
+                Text(stageDetail(stage, progress: progress))
+                    .font(.caption)
+                    .foregroundStyle(stage == "error" ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if stage == "error" {
+                    Button("重试更新") {
+                        Task { _ = await model.startUpdate() }
+                    }
+                    .controlSize(.small)
                 }
             }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 
-    private func stageText(_ stage: String) -> String {
+    private func stageTitle(_ stage: String) -> String {
         switch stage {
         case "checking": return "正在检查更新"
         case "found": return "已找到新版本"
         case "downloading", "download": return "正在下载更新"
-        case "extracting", "unzipping": return "正在解压"
-        case "installing": return "正在安装"
-        case "restarting": return "正在重启"
+        case "extracting", "unzipping": return "正在解压更新包"
+        case "installing": return "正在安装更新"
+        case "restarting": return "更新已安装，正在重启"
         case "done": return "更新完成"
+        case "up_to_date": return "已经是最新版本"
         case "error": return "更新失败"
         default: return stage
+        }
+    }
+
+    private func stageDetail(_ stage: String, progress: Double) -> String {
+        let versionPart = latestVersion.isEmpty ? "" : " v\(latestVersion)"
+        switch stage {
+        case "checking":
+            return "正在从 GitHub Release 获取版本信息…"
+        case "downloading", "download":
+            return "正在下载更新包\(versionPart)，已完成 \(Int(progress.rounded()))%。请不要退出应用。"
+        case "extracting", "unzipping":
+            return "正在解压更新包\(versionPart)…"
+        case "installing":
+            return "正在安装更新\(versionPart)，请稍候，不要退出应用。"
+        case "restarting":
+            return "更新已安装，应用即将自动重启并完成更新。"
+        case "up_to_date":
+            return "当前版本已经是最新版本。"
+        case "done":
+            return "更新完成。"
+        case "error":
+            let message = stringVal(model.updateState["error"])
+            return message.isEmpty ? "更新过程中出现错误，请重试。" : message
+        default:
+            return ""
         }
     }
 
@@ -750,6 +1037,9 @@ struct AboutSettingsView: View {
             } else if boolVal(res["ok"]) || res["ok"] == nil {
                 latest = [:]
                 model.showToast("已经是最新版本", error: false)
+            } else {
+                let message = stringVal(res["error"] ?? "检查更新失败")
+                model.showToast(message, error: true)
             }
         }
     }

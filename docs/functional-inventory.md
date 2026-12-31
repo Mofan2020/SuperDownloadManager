@@ -253,7 +253,7 @@
 | F140 | 带宽限制 | Settings → 默认 | 数字输入框，单位 KB/s，0 = 不限速 | `App/MainWindow/SettingsView.swift:216-224, 559-575` | 存的是 **KB/s**，`applyPersistedBandwidth` 时 ×1024 转 bytes/s；运行时通过 `UserDefaults.didChangeNotification` 实时推送 | 同上；注意单位 |
 | F141 | 开机自启 | Settings → 启动 | `sdm.openAtLogin`；绑定 `LaunchAtLogin.setEnabled`（`SMAppService.mainApp`） | `App/MainWindow/SettingsView.swift:234-236, 259-267` | 开关**立即**注册/注销；应用启动时 `syncFromStorage()` 补齐（v1.0.4 只存 Bool 不注册，R-23） | 同上 |
 | F142 | 更新通道 | Settings → 启动 | `sdm.updateChannel`：`stable` / `pre`（**🚧 无实现**，Sparkle 未接） | `App/MainWindow/SettingsView.swift:243-249` | 值被存下来但**没有任何消费者** | 可保留为占位，或接真实更新源 |
-| F143 | 分类规则查看 | Settings → 分类 | 列出 7 类 + 扩展名清单（只读）；带自动分类开关 | `App/MainWindow/SettingsView.swift:581-629` | **只读**，不能编辑（v1.0.5+ 的编辑功能未实现） | 可只读保留 |
+| F143 | 分类规则 | Settings → 分类 | 列出当前分类与扩展名，可开启自动分类；v2.5.2 起后端分类持久化到 `config_dir()/categories.json`，macOS 设置页可编辑内置分类、添加自定义分类、删除、恢复默认 | `App/MainWindow/SettingsView.swift:581-629` | 当前实现见 `docs/api-contract.md` §7.3/§7.4（`get_categories / save_category / delete_category / restore_default_categories`）；初版只读，现已可编辑 |
 | F144 | 站点规则页 | Settings → 站点规则 | 见 F110-F113 | `App/MainWindow/SiteRulesView.swift` | — | — |
 | F145 | 关于页 | Settings → 关于 | 应用图标（96×96）+ 名称 + 版本（读 `CFBundleShortVersionString`）+ MIT License + 版权 | `App/MainWindow/SettingsView.swift:269-286` | 版本号从 Info.plist 读 | 同上 |
 | F146 | 日志设置项 | Settings → 日志 | 最低级别 / 保存到磁盘开关 / 保留天数 / 轮转 KB / 行数上限；改动即时 `SDMLogger.updateSettings` | `App/MainWindow/SettingsView.swift:292-400, 405-412` | 每次改动都重算完整 `SDMLogSettings` 快照（不是逐项改）；**⚠️** 应用启动时不从 UserDefaults 恢复（R-24） | 启动时必须从持久化恢复 |

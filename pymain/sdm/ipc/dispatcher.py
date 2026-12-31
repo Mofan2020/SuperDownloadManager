@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .. import paths
-from ..engine.categories import category_for_extension, category_from_url
+from ..engine.categories import category_from_url, resolve_category_ref
 from ..engine.download_engine import DownloadEngine, StartSpec, TaskSummary
 from ..logging_setup import CAT_IPC, get_logger
 from .protocol import (
@@ -178,7 +178,7 @@ class Dispatcher:
         if not _classify_enabled():
             folder = ""
         elif isinstance(category, str) and category:
-            cat = category_for_extension(category)
+            cat = resolve_category_ref(category)
             folder = cat.folder_name if cat else category.capitalize()
         else:
             folder = category_from_url(url).folder_name

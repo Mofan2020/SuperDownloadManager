@@ -7,7 +7,7 @@
 
 - **是什么**：IDM 对标的下载管理器。Python 版（`pymain/`，包名 `sdm`）+ 浏览器扩展
   （`Extensions/`）接管浏览器下载，pywebview 做界面，支持 Windows 与 macOS。
-- **当前版本**：v2.5.1（`pymain/sdm/version.py` 是唯一事实源）。
+- **当前版本**：v2.5.2（`pymain/sdm/version.py` 是唯一事实源）。
 - **Swift 版已全部并入 main 并删除**，仓库里只剩 `pymain/` 与 `Extensions/`。
   早期 Swift 版的决策记录还留着（很多行为的由来在那里），代码在 git 历史里。
 - **不支持 Linux**，也没有支持计划。
@@ -2671,3 +2671,45 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - `xcodebuild` Debug `BUILD SUCCEEDED`；offline 探针（同源码编译 `AppModel`）验证站点规则增查删清、计划任务增查删、`hide_dock_when_window_closed` 保存后模型与通知联动；`NSHostingView` 离屏截图核对概览、设置通用/分类/站点规则/浏览器接管、计划任务页渲染与中文字段（离屏截图不反映系统侧栏选中高亮与材质，不代表真机视觉已验证）。
 - 新增 `tests/test_api_server.py::test_translations_locale_override` 覆盖 `get_translations` 语言覆盖与 schema 分区。
 - 未验证：真机窗口关闭后 Dock 隐藏与菜单栏唤回（需要实际点击验证）；计划任务到点触发在 Swift 界面的刷新表现；Windows 侧未改动。
+
+## v2.5.2 · 可编辑分类、更新进度、线程详情、油猴令牌与语言提示（2026-12-31）
+
+### 分类持久化与判定
+
+- 新增 `sdm/category_store.py`：分类存 `config_dir()/categories.json`（`paths.categories_path()`）。默认七个内置分类（`video/music/pictures/archives/documents/software/other`），用户可改内置分类的名称、目标文件夹与扩展名，可新增自定义分类（id 为 `custom-<8 位十六进制>`，插入在 `other` 之前），可删除任意分类（`other` 是未匹配文件的兜底分类，拒绝删除），可一键恢复默认。校验：名称/文件夹非空、文件夹长度与非法字符（`/\:*?"<>|`、`.`、`..`）、扩展名格式与跨分类冲突（同一扩展名只能属于一个分类）；写盘走临时文件 + `replace`。
+- `sdm/engine/categories.py` 改为读取当前生效的分类定义，缓存按 `categories.json` 的路径、mtime、大小、inode 与 store 的写盘版本号失效。`DownloadCategory.folder_name` 动态取分类定义里的文件夹名（未配置时回退默认 `Video` 等）。`resolve_category_ref` 同时接受分类 id 与扩展名；自定义分类返回带 `.value` / `.folder_name` 的 `DynamicCategory`。`category_from_url` 未命中时回退到 `other`（若被删则取列表首个分类）。
+- `download_engine._resolve_category_id` 改用 `resolve_category_id`（接受自定义分类 id，仍忽略 `auto`/空）；`ipc/dispatcher.py` 的分类目录解析改用 `resolve_category_ref`。`gui/bridge.py` 的 `_resolve_category`、`get_default_dir` 同步支持自定义分类；`_bootstrap_snapshot["categories"]` 返回当前生效的 id 列表。
+- HTTP API 新增 `get_categories / save_category / delete_category / restore_default_categories`（`API_METHODS` 78 个），成功写操作广播 `categories_updated` 事件。相关说明见 `docs/api-contract.md` §7.2–7.4。
+- macOS：`Models.swift` 新增 `CategoryDef`；`AppModel.categories` + `refreshCategories()/saveCategory/deleteCategory/restoreDefaultCategories`；`SidebarItem` 的分类改为 `.category(String)` 关联值，侧边栏、「分类统计」卡片、添加下载与剪贴板分类选择器、任务详情分类名全部按当前分类列表渲染。设置 → 分类页重写为可编辑列表：显示内置/自定义标签、编辑表单（名称、文件夹、扩展名）、添加、单项删除（带确认，`other` 禁用删除）、恢复默认（带确认）；错误（如扩展名冲突）显示在页首与编辑表单内。
+
+### 更新进度与重启反馈
+
+- 后端 `_set_update_state` 每次变更都广播 `update_state` 事件（完整状态对象），进入 `restarting` 时仍额外发一次 `restarting`。
+- Swift `AboutSettingsView` 重写更新区：`downloading` 显示线性进度条与百分比，`installing`/`restarting` 显示阶段说明与加载指示，错误显示原因并可重试；点击更新走 `AppModel.startUpdate()`，立即进入「正在检查更新」并在授权失败时提示。收到 `restarting` 后延迟约 1.6 秒调用 `NSApp.terminate(nil)`，由 updater 拉起新实例。
+- 进度数值是 0–100（后端 `round(min(percent, 100.0), 1)`），Swift 旧代码按 0–1 判断与渲染，导致进度条不出现；已统一按 0–100 展示。
+- Windows `app.js` 的更新卡片在 `downloading`/`installing` 时新增 6px 进度条，保留百分比文字与 500ms 轮询。
+
+### 语言切换提示
+
+- `settingsLanguageHint` 改为“更改后需要重启应用生效。”/“Restart the app to apply this change.”；新增 `settingsLanguageRestart` 中英文案。
+- Swift 设置页在保存 `locale` 后显示 toast，并根据启动时的语言与当前设置差异在页面顶部显示持久提示条「语言设置已保存 / 重启应用后生效。」；切回原语言后提示自动消失。
+- Windows 设置页的 `locale` 下拉改为调用 `save_settings` 持久化并 `alert` 提示重新启动，不再当场替换翻译目录。
+
+### 油猴脚本配对令牌
+
+- 脚本顶部增加「用户配置」区块：`const SDM_PAIR_TOKEN = "__SDM_PAIR_TOKEN__";` 与 `const SDM_PORT = 7955;`，并写明两种填写方式（改脚本顶部或油猴菜单「设置 SDM 配对令牌」）。`get_userscript_info` / `save_userscript` 导出时照旧替换带引号的占位符。
+- 关键修复：原脚本里 `INJECTED_TOKEN` 与哨兵 `LOOKUP_PLACEHOLDER` 同为带引号的 `"__SDM_PAIR_TOKEN__"`，导出注入会把两处一起换成同一个 token，`INJECTED_TOKEN !== LOOKUP_PLACEHOLDER` 永远为假，注入的令牌被判为无效。哨兵改为拼接字符串 `"__SDM_" + "PAIR_TOKEN__"`，不被替换；`validInjectedToken()` 恢复生效。
+- `sendToSdm` 改用 `ensureToken()`：没配对时点击下载会直接弹出令牌输入框，输入后立刻继续提交；取消则提示从菜单或脚本顶部填写。油猴脚本版本 1.0.1。
+- macOS「浏览器接管」页与脚本头部说明已同步，写明 SDM_PAIR_TOKEN 位置。
+
+### 任务详情线程信息
+
+- Swift `TaskChunk` 增加 `start/end/elapsedSeconds/idleSeconds` 解析（`optionalDouble`）、状态（已完成/下载中/排队中）、卡住判定（下载中且 `idle_seconds > 15`）、平均速率（`bytes_done / elapsed_seconds`）与字节范围。
+- `TaskDetailView` 重写分片卡片为「线程详情」：去掉 64 个上限，渲染全部分片，表格式显示块号、状态（卡住标红）、进度条与「已下载 / 分片大小」、耗时、速率，行内 `.help` 显示分片编号、字节范围与状态。
+- `AppModel.pollOnce` 在选中任务时以 `quiet: true` 刷新 `get_task_detail`，下载过程中分片明细每 1.5 秒更新且不闪烁加载指示；手动刷新按钮保留。
+
+### 验证
+
+- 后端：新增 `tests/test_custom_categories.py`（8 条：默认分类、内置修改与缓存失效、扩展名冲突、自定义分类判定、删除/恢复、校验、bridge 往返与事件、油猴令牌注入）与 `tests/test_updater.py::test_update_progress_emits_state_and_restarting_events`。`pytest -q` 全量退出码 0（新增 9 条包含在内）；`ruff check .` 在 0.12.12 与 0.17.8 下均通过；8 个 `pymain/tests/*.mjs` 脚本全部退出码 0。
+- Swift：`xcodebuild` Debug `BUILD SUCCEEDED`。`AppModel` 探针连接真实 daemon（17962）：内置 `video` 改名「影片」/文件夹 `Movies`、新增自定义分类（`custom-…`，文件夹 `Ebooks`）、扩展名冲突拒绝、`other` 删除被拒、删除自定义分类后剩 7 项、恢复默认后回到「视频 / Video」。用本机支持 Range 的 HTTP 服务按自定义分类创建下载任务，落盘目录含 `Ebooks`，`get_task_detail` 返回 46 个分片，Swift `TaskChunk` 解析出 `elapsed_seconds=0.29`、平均速率与完成状态。
+- 未验证：真机点击「下载并安装更新」到自动重启的完整链路（会替换应用并退出，无法在测试环境实际触发）；真机语言切换后重启的实际界面语言（Swift 客户端界面文案目前固定中文）；Windows 真实界面（本机为 macOS）；真实 Tampermonkey 中在 127.0.0.1 页面的注入行为。

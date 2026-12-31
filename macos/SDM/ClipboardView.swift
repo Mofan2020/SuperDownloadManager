@@ -12,10 +12,9 @@ struct ClipboardView: View {
     @State private var errorText = ""
     @State private var successText = ""
 
-    private let categories: [(String, String)] = [
-        ("auto", "自动"), ("other", "其他"), ("video", "视频"), ("music", "音乐"), ("pictures", "图片"),
-        ("archives", "压缩包"), ("documents", "文档"), ("software", "软件"),
-    ]
+    private var categoryOptions: [(String, String)] {
+        [("auto", "自动")] + model.categories.map { ($0.id, $0.name) }
+    }
 
     private var candidate: ClipboardCandidate? { model.clipboardCandidate }
 
@@ -108,7 +107,7 @@ struct ClipboardView: View {
         VStack(alignment: .leading, spacing: 10) {
             FormRow(label: "分类") {
                 Picker("", selection: $category) {
-                    ForEach(categories, id: \.0) { item in
+                    ForEach(categoryOptions, id: \.0) { item in
                         Text(item.1).tag(item.0)
                     }
                 }

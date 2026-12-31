@@ -24,7 +24,7 @@ struct RootView: View {
             sidebar
         } detail: {
             detailContent
-                .navigationTitle(model.view.title)
+                .navigationTitle(model.viewTitle(model.view))
                 .navigationSubtitle(navigationSubtitle)
                 .toolbar { toolbarContent }
         }
@@ -58,8 +58,14 @@ struct RootView: View {
                 }
             }
             Section("分类") {
-                ForEach(SidebarItem.categoryItems, id: \.self) { item in
-                    SidebarRow(item: item, count: model.count(for: item))
+                ForEach(model.categories) { category in
+                    SidebarRow(
+                        item: .category(category.id),
+                        count: model.count(for: .category(category.id)),
+                        titleOverride: category.name,
+                        iconOverride: model.categoryIconName(category.id),
+                        tintOverride: categoryTint(category.id)
+                    )
                 }
             }
             Section("其他") {
@@ -234,14 +240,17 @@ struct RootView: View {
 struct SidebarRow: View {
     let item: SidebarItem
     let count: Int?
+    var titleOverride: String? = nil
+    var iconOverride: String? = nil
+    var tintOverride: Color? = nil
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: item.icon)
+            Image(systemName: iconOverride ?? item.icon)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(item.tint)
+                .foregroundStyle(tintOverride ?? item.tint)
                 .frame(width: 19)
-            Text(item.title)
+            Text(titleOverride ?? item.title)
                 .font(.system(size: 13))
                 .lineLimit(1)
             Spacer(minLength: 4)

@@ -18,8 +18,8 @@ targets:
       properties:
         CFBundleDisplayName: Super Download Manager
         CFBundleName: Super Download Manager
-        CFBundleShortVersionString: "2.5.0"
-        CFBundleVersion: "17"
+        CFBundleShortVersionString: "2.5.2"
+        CFBundleVersion: "19"
         CFBundleIconFile: AppIcon.icns
         NSAppleScriptEnabled: true
         OSAScriptingDefinition: SuperDownloadManager.sdef
@@ -37,8 +37,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.skyc8266.superdownloadmanager
         PRODUCT_NAME: SuperDownloadManager
-        MARKETING_VERSION: "2.5.0"
-        CURRENT_PROJECT_VERSION: "17"
+        MARKETING_VERSION: "2.5.2"
+        CURRENT_PROJECT_VERSION: "19"
         SWIFT_VERSION: "5.0"
         SWIFT_STRICT_CONCURRENCY: minimal
         CODE_SIGN_STYLE: Manual

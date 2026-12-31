@@ -135,6 +135,10 @@ def schedules_path() -> Path:
     return config_dir() / "schedules.json"
 
 
+def categories_path() -> Path:
+    return config_dir() / "categories.json"
+
+
 def api_token_path() -> Path:
     """后端 HTTP API 的配对 token 文件。权限 0600，只给当前用户读。"""
     return config_dir() / "api.token"

@@ -231,7 +231,7 @@ struct DashboardView: View {
                                     Text(item.filename)
                                         .font(.system(size: 12.5, weight: .medium))
                                         .lineLimit(1)
-                                    Text(categoryTitle(item.category))
+                                    Text(model.categoryName(item.category))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -264,53 +264,59 @@ struct DashboardView: View {
     private var categoryCard: some View {
         let stats = Dictionary(uniqueKeysWithValues: (model.dashboard?.byCategory ?? []).map { ($0.id, $0) })
         let fallback = Dictionary(uniqueKeysWithValues: model.categoryStats.map { ($0.id, $0) })
-        let maxBytes = max(1, SidebarItem.categoryItems.compactMap { item -> Int? in
-            guard let key = item.categoryValue else { return nil }
-            return (stats[key] ?? fallback[key])?.bytes
+        let maxBytes = max(1, model.categories.map { cat in
+            (stats[cat.id] ?? fallback[cat.id])?.bytes ?? 0
         }.max() ?? 1)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("分类统计")
                     .font(.headline)
                 Spacer()
-            }
-            VStack(spacing: 10) {
-                ForEach(SidebarItem.categoryItems, id: \.self) { item in
-                    let key = item.categoryValue ?? "other"
-                    let row = stats[key] ?? fallback[key]
-                    let bytes = row?.bytes ?? 0
-                    let count = row?.count ?? 0
-                    Button {
-                        model.view = item
-                    } label: {
-                        HStack(spacing: 9) {
-                            IconBadge(systemName: item.icon, tint: item.tint, size: 24)
-                            Text(item.title)
-                                .font(.system(size: 12.5))
-                                .frame(width: 44, alignment: .leading)
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Color.primary.opacity(0.06))
-                                    Capsule()
-                                        .fill(item.tint.opacity(0.75))
-                                        .frame(width: max(bytes > 0 ? 4 : 0, geo.size.width * CGFloat(bytes) / CGFloat(maxBytes)))
-                                }
-                            }
-                            .frame(height: 6)
-                            Text("\(count)")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24, alignment: .trailing)
-                            Text(formatSize(bytes))
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 56, alignment: .trailing)
-                        }
-                        .contentShape(Rectangle())
-                    }
+                Button("管理分类") { model.view = .settings }
                     .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(model.categories) { cat in
+                        let key = cat.id
+                        let row = stats[key] ?? fallback[key]
+                        let bytes = row?.bytes ?? 0
+                        let count = row?.count ?? 0
+                        Button {
+                            model.view = .category(key)
+                        } label: {
+                            HStack(spacing: 9) {
+                                IconBadge(systemName: model.categoryIconName(key), tint: categoryTint(key), size: 24)
+                                Text(cat.name)
+                                    .font(.system(size: 12.5))
+                                    .lineLimit(1)
+                                    .frame(width: 60, alignment: .leading)
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.primary.opacity(0.06))
+                                        Capsule()
+                                            .fill(categoryTint(key).opacity(0.75))
+                                            .frame(width: max(bytes > 0 ? 4 : 0, geo.size.width * CGFloat(bytes) / CGFloat(maxBytes)))
+                                    }
+                                }
+                                .frame(height: 6)
+                                Text("\(count)")
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, alignment: .trailing)
+                                Text(formatSize(bytes))
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 56, alignment: .trailing)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }

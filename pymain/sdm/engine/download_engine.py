@@ -29,7 +29,7 @@ from pathlib import Path
 from ..history_store import HistoryEntry, HistoryStore
 from ..logging_setup import CAT_ENGINE, CAT_QUEUE, CAT_STORE, get_logger
 from . import work_dir
-from .categories import DownloadCategory, category_for_download, category_from_url
+from .categories import category_for_download, category_from_url, resolve_category_id
 from .content_sniffer import ContentProbe, ProbeError
 from .download_flow import DownloadFlow, FlowError, FlowFailure
 from .errors import ErrorCategory, TaskError
@@ -202,10 +202,7 @@ def _resolve_category_id(name: str | None) -> str | None:
     value = str(name).strip().lower()
     if not value or value == "auto":
         return None
-    try:
-        return DownloadCategory(value).value
-    except ValueError:
-        return None
+    return resolve_category_id(value)
 
 
 @dataclass
