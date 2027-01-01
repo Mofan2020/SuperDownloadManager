@@ -11,6 +11,7 @@ import io
 import os
 import plistlib
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -238,6 +239,7 @@ class TestApplyUpdate:
         assert updater._parse_windows_exe_from_command(f"{exe} %1") == exe
         assert updater._parse_windows_exe_from_command("") is None
 
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 更新看门狗脚本只在 macOS 上执行")
     def test_macos_relaunch_waits_for_gui_and_backend_before_cleanup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
