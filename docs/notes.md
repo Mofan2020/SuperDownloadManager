@@ -7,7 +7,7 @@
 
 - **是什么**：IDM 对标的下载管理器。Python 版（`pymain/`，包名 `sdm`）+ 浏览器扩展
   （`Extensions/`）接管浏览器下载，pywebview 做界面，支持 Windows 与 macOS。
-- **当前版本**：v2.5.3（`pymain/sdm/version.py` 是唯一事实源）。
+- **当前版本**：v2.5.4（`pymain/sdm/version.py` 是唯一事实源）。
 - **Swift 版已全部并入 main 并删除**，仓库里只剩 `pymain/` 与 `Extensions/`。
   早期 Swift 版的决策记录还留着（很多行为的由来在那里），代码在 git 历史里。
 - **不支持 Linux**，也没有支持计划。
@@ -2736,3 +2736,24 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 确定性复现（本地 HTTP 服务器，24 MiB，32 连接，前 20 条连接延迟 2.2 秒发响应头）：修复前总耗时 9.42 秒、首次字节后最长停滞 2.06 秒，停滞点线程为 13 完成 / 19 个 0 字节（`chunks=32`）；修复后总耗时 7.28 秒，分片数 89，尾段仍有 1.48 秒等待 19 条慢连接剩余小片。GitHub Release 24 MiB 实测：修复前（安装的 v2.5.2）8.3 MiB 处停 3.18 秒（12 完成 / 20 个 0 字节，`chunks=32`）；修复后源码 daemon 8.33 秒完成，首字节后无 ≥0.5 秒停滞，`chunks` 从 33 涨到 91，快照中 32 个分片为 `downloading`（含 29 个 0 字节分片）、1 个 `queued`。
 - `pytest tests -q` 全量退出码 0（3 skipped）；`ruff check .` 在 0.12.12 与 0.17.8 下全过；8 个 `tests/*.mjs` 全过；`xcodebuild` Debug `BUILD SUCCEEDED`。
 - 未验证：真机 GUI 中该版本的线程详情状态与整段下载观感；Windows 真实界面（本机为 macOS）。
+
+## v2.5.4 · 自动更新安装收尾与重启（2027-01-01）
+
+### 根因
+
+自动更新下载完成、替换应用包之后，后端调用 `_quit_after_update()`：`ServiceBridge` 没有 `on_quit` 回调，于是立刻 `os._exit(0)`。`restarting` 事件已经塞进 SSE 队列但还没发出去，进程就没了；macOS Swift 客户端只在事件回调里安排退出，因此旧窗口一直停在「正在安装更新」。`apply_update()` 紧接着立刻 `shutil.rmtree(backup)`，把旧 GUI 与旧后端正在运行的 `.app.old` 删掉；旧窗口没有退出路径，`sleep 2; open -n` 即便拉起新实例，也只留下旧窗口继续显示旧状态。新后端由 LaunchAgent 从替换后的路径拉起，但没有任何机制会关掉旧 GUI。
+
+### 改动
+
+- `updater.apply_update()` macOS：替换前校验更新包 `CFBundleIdentifier`、`CFBundleShortVersionString`（传了 `version` 时）与目标目录可写权限；替换完成后不再立即删除 `.old`，而是把退出看门狗脚本写到临时工作目录并派生。看门狗等旧 GUI 进程（`_macos_gui_pids()` 在替换前按 `Contents/MacOS` 路径采集，等不到时兜底按目标路径匹配）与旧后端 PID 退出，必要时 `TERM` 旧 GUI；随后删除 `.old`，等待 1 秒再 `open -n` 新应用，并把结果写到 `result_path`，最后清理工作目录。看门狗作为独立会话进程运行，不随旧后端退出而死。
+- `GuiBridge._run_update()` 传 `wait_pid=os.getpid()`、`result_path=config_dir()/update-result.txt`、`version=info.version`。`_quit_after_update()` 在没有进程内 `on_quit` 回调时等待 `RESTART_EXIT_DELAY`（默认 2.5 秒）再 `os._exit(0)`，给 SSE 事件与客户端退出留时间；有回调的进程内路径保持原样。
+- Swift `AppModel`：把安排退出的逻辑抽成 `scheduleRestartIfNeeded()`；SSE 的 `restarting` 与轮询 `get_update_state` 都走这里。轮询在更新阶段（`checking` / `downloading` / `installing` / `restarting`）即使离开设置页也继续查更新状态，作为 SSE 丢失时的兜底；退出安排只触发一次。
+- Windows：`_windows_update_target()` 先找正在运行的 `SuperDownloadManager.exe`，再读 URL scheme 注册表里的命令路径，不再拿后端 `sdmd.exe` 的 `sys.executable` 当替换目标；找不到界面程序时直接报错要求手动替换。
+- 版本 2.5.4（`version.py`、`pyproject.toml`、四个扩展 manifest、`macos/project.yml`），`BUILD_NUMBER=21`。
+
+### 验证
+
+- 新增 `tests/test_updater.py::test_macos_relaunch_waits_for_gui_and_backend_before_cleanup`：真实执行看门狗脚本，两个占位进程（GUI 0.4 秒、后端 0.9 秒）退出前 `update-result.txt` 不出现、`.old` 仍在；退出后结果为 `status=success version=2.5.4`，`.old` 与临时工作目录都已清理。
+- 新增 `test_macos_update_rejects_wrong_version_before_replacing`、`test_quit_after_update_waits_before_exit_when_no_callback`、`test_windows_scheme_command_parses_quoted_exe`，并扩展 `test_start_update_runs_in_background_and_quits` 断言透传 `wait_pid`、`result_path` 与 `version`。
+- `pytest tests -q` 全量退出码 0；`ruff check .` 在 0.12.12 下通过；`xcodebuild` Debug `BUILD SUCCEEDED`。
+- 未验证：真机打包版点击「下载并安装更新」到旧窗口退出、新版本自动打开的完整链路（会替换 `/Applications` 下的应用，本机没有实跑）；Windows 真机。旧版 v2.5.3 及更早版本内置的仍是旧更新器，升级到 v2.5.4 需要手动下载安装一次，之后的应用内更新才走新逻辑。

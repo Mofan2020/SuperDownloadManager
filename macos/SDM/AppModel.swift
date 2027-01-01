@@ -192,7 +192,7 @@ final class AppModel: ObservableObject {
         if pollCounter % 4 == 0 { await refreshSettings() }
         if view == .dashboard { await refreshDashboard() }
         if view == .history { await refreshHistory() }
-        if view == .settings { await refreshUpdateState() }
+        if view == .settings || updateStageIsActive { await refreshUpdateState() }
         if let selected = selectedTaskID {
             await loadTaskDetail(selected, quiet: true)
         }
@@ -449,8 +449,31 @@ final class AppModel: ObservableObject {
         guard connected else { return }
         do {
             let dict = try await client.dict("get_update_state")
-            if !dict.isEmpty { updateState = dict }
+            if !dict.isEmpty {
+                updateState = dict
+                scheduleRestartIfNeeded()
+            }
         } catch {}
+    }
+
+    private var updateStageIsActive: Bool {
+        let stage = stringVal(updateState["stage"])
+        return stage == "checking" || stage == "downloading"
+            || stage == "installing" || stage == "restarting"
+    }
+
+    private func scheduleRestartIfNeeded() {
+        guard stringVal(updateState["stage"]) == "restarting" else { return }
+        if updateTerminationScheduled { return }
+        updateTerminationScheduled = true
+        showToast("更新已安装，应用即将重启…", error: false)
+        // SSE 丢失时靠轮询补上这一步；后端会等几秒再退出，给这里留出退出时间。
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if Task.isCancelled { return }
+            _ = self
+            NSApp.terminate(nil)
+        }
     }
 
     @discardableResult
@@ -561,16 +584,7 @@ final class AppModel: ObservableObject {
             }
         case "restarting":
             updateState = ["stage": "restarting", "progress": 100.0, "version": updateState["version"] ?? NSNull(), "error": NSNull()]
-            showToast("更新已安装，应用即将重启…", error: false)
-            if !updateTerminationScheduled {
-                updateTerminationScheduled = true
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 1_600_000_000)
-                    if Task.isCancelled { return }
-                    _ = self
-                    NSApp.terminate(nil)
-                }
-            }
+            scheduleRestartIfNeeded()
         default:
             break
         }

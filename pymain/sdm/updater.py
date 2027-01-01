@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -308,9 +309,166 @@ def build_windows_update_script(new_exe: Path, target_exe: Path) -> str:
     )
 
 
+def _read_bundle_info(bundle: Path) -> dict:
+    info_path = bundle / "Contents" / "Info.plist"
+    if not info_path.is_file():
+        return {}
+    try:
+        data = plistlib.loads(info_path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _macos_gui_pids(bundle: Path) -> list[int]:
+    """当前从 ``bundle`` 的 Contents/MacOS 跑着的 GUI 进程（后端自己不算）。"""
+    try:
+        import psutil
+    except Exception:
+        return []
+    prefix = os.path.realpath(bundle / "Contents" / "MacOS").rstrip("/") + os.sep
+    pids: list[int] = []
+    try:
+        for proc in psutil.process_iter(["pid", "exe"]):
+            exe = proc.info.get("exe")
+            if not exe:
+                continue
+            if os.path.realpath(exe).startswith(prefix):
+                pids.append(int(proc.info["pid"]))
+    except Exception:
+        pass
+    return pids
+
+
+def build_macos_relaunch_script(
+    target: Path,
+    backup: Path,
+    work_dir: Path,
+    *,
+    daemon_pid: int | None = None,
+    gui_pids: list[int] | None = None,
+    result_path: Path | None = None,
+    version: str | None = None,
+    open_command: str = "/usr/bin/open -n",
+) -> str:
+    """生成退出后清备份、重新打开新应用的看门狗脚本。
+
+    脚本放在临时目录里，因此不会被它要清理/替换的 .app 带走。先等 GUI 退出
+    （等不到就强制结束旧实例），再等后端旧进程退出，然后清掉 .old 备份并
+    启动新版本。结果写进 result_path，下次排障能看出是替换成功还是重开失败。
+    """
+    template = r"""#!/bin/sh
+set -u
+
+TARGET=__TARGET__
+BACKUP=__BACKUP__
+WORK=__WORK__
+OLD_PID=__OLD_PID__
+GUI_PIDS="__GUI_PIDS__"
+VERSION=__VERSION__
+RESULT=__RESULT__
+
+write_result() {
+    [ -n "$RESULT" ] || return 0
+    /bin/rm -f "$RESULT" 2>/dev/null || true
+    {
+        printf 'status=%s\n' "$1"
+        printf 'version=%s\n' "$VERSION"
+        printf 'message=%s\n' "$2"
+    } > "$RESULT" 2>/dev/null || true
+    /bin/chmod 644 "$RESULT" 2>/dev/null || true
+}
+
+pid_alive() {
+    /bin/kill -0 "$1" 2>/dev/null || return 1
+    case "$(/bin/ps -o stat= -p "$1" 2>/dev/null)" in
+        *Z*) return 1 ;;
+    esac
+    return 0
+}
+
+gui_alive() {
+    if [ -n "$GUI_PIDS" ]; then
+        for p in $GUI_PIDS; do
+            pid_alive "$p" && return 0
+        done
+        return 1
+    fi
+    /bin/ps -axo command= 2>/dev/null | /usr/bin/grep -F "$TARGET/Contents/MacOS/" >/dev/null 2>&1
+}
+
+# 等旧的 GUI 收到「即将重启」后自己退出（最多 30 秒）。
+i=0
+while [ "$i" -lt 150 ] && gui_alive; do
+    /bin/sleep 0.2
+    i=$((i + 1))
+done
+if gui_alive; then
+    if [ -n "$GUI_PIDS" ]; then
+        for p in $GUI_PIDS; do
+            /bin/kill -TERM "$p" 2>/dev/null || true
+        done
+    else
+        /usr/bin/pkill -TERM -f "$TARGET/Contents/MacOS/" >/dev/null 2>&1 || true
+    fi
+    /bin/sleep 1
+fi
+
+# 等后端旧进程退出（它会在广播 restarting 后稍作停留再退出）。
+if [ -n "$OLD_PID" ]; then
+    i=0
+    while [ "$i" -lt 150 ] && pid_alive "$OLD_PID"; do
+        /bin/sleep 0.2
+        i=$((i + 1))
+    done
+fi
+
+if [ -n "$BACKUP" ]; then
+    /bin/rm -rf "$BACKUP" >/dev/null 2>&1 || true
+fi
+/bin/sleep 1
+if __OPEN_CMD__ "$TARGET" >/dev/null 2>&1; then
+    write_result success "已更新到 $VERSION"
+else
+    write_result relaunch_failed "已替换应用到 $TARGET，但自动重新打开失败，请手动打开"
+fi
+
+/bin/rm -rf "$WORK" >/dev/null 2>&1 || true
+"""
+    replacements = {
+        "__TARGET__": shlex.quote(str(target)),
+        "__BACKUP__": shlex.quote(str(backup)),
+        "__WORK__": shlex.quote(str(work_dir)),
+        "__OLD_PID__": shlex.quote(str(daemon_pid) if daemon_pid else ""),
+        "__GUI_PIDS__": " ".join(str(p) for p in (gui_pids or [])),
+        "__VERSION__": shlex.quote(str(version or "")),
+        "__RESULT__": shlex.quote(str(result_path) if result_path else ""),
+        "__OPEN_CMD__": open_command,
+    }
+    script = template
+    for key, value in replacements.items():
+        script = script.replace(key, value)
+    return script
+
+
+def _spawn_macos_relaunch(script_path: Path) -> bool:
+    try:
+        subprocess.Popen(
+            ["/bin/sh", str(script_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        return False
+    return True
+
+
 def _relaunch_macos_after_exit(bundle: Path) -> None:
-    """等旧进程退出（释放单实例锁）后再启动新版本。"""
-    script = f"sleep 2; /usr/bin/open -n {shlex.quote(str(bundle))}"
+    """兜底：看门狗没能派生时，等几秒再启动（旧行为）。"""
+    script = f"sleep 3; /usr/bin/open -n {shlex.quote(str(bundle))}"
     subprocess.Popen(
         ["/bin/sh", "-c", script],
         start_new_session=True,
@@ -319,20 +477,87 @@ def _relaunch_macos_after_exit(bundle: Path) -> None:
     )
 
 
+def _parse_windows_exe_from_command(command: str) -> Path | None:
+    """从 URL scheme 注册的 ``"C:\\...\\SuperDownloadManager.exe" "%1"`` 取 exe。"""
+    text = (command or "").strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        raw = text[1:end] if end != -1 else text[1:]
+    else:
+        raw = text.split(" ", 1)[0]
+    path = Path(raw)
+    return path if path.is_file() else None
+
+
+def _windows_update_target() -> Path | None:
+    """Windows 打包版要替换的是 GUI 的 exe，不是 daemon 的 sdmd.exe。
+
+    daemon 与 GUI 是两个进程，daemon 的 ``sys.executable`` 指向运行时目录里的
+    ``sdmd.exe``；把更新包里的 GUI exe 复制过去会把 daemon 弄坏。先找正在
+    运行的 SuperDownloadManager.exe，找不到再读注册表里 URL scheme 登记的
+    路径；两者都没有就报错，留给用户手动替换。
+    """
+    if getattr(sys, "frozen", False):
+        own = Path(sys.executable)
+        if own.name.lower() == "superdownloadmanager.exe":
+            return own
+    if sys.platform != "win32":
+        return None
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            if proc.info.get("pid") == os.getpid():
+                continue
+            if (proc.info.get("name") or "").lower() == "superdownloadmanager.exe":
+                exe = proc.info.get("exe")
+                if exe and Path(exe).is_file():
+                    return Path(exe)
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Classes\superdownloadmanager\shell\open\command",
+        ) as key:
+            command = str(winreg.QueryValueEx(key, "")[0])
+        found = _parse_windows_exe_from_command(command)
+        if found is not None:
+            return found
+    except Exception:
+        pass
+    return None
+
+
 def apply_update(
     zip_path: Path,
     *,
     platform: str | None = None,
     app_path: Path | None = None,
     relaunch: bool = True,
+    wait_pid: int | None = None,
+    result_path: Path | None = None,
+    version: str | None = None,
+    open_command: str = "/usr/bin/open -n",
 ) -> Path:
-    """把下载好的更新包装上去。返回被替换的路径（.app 或 .exe）。"""
+    """把下载好的更新包装上去。返回被替换的路径（.app 或 .exe）。
+
+    macOS 上替换完成后派生一个退出看门狗脚本：它等旧 GUI 和后端进程退出，
+    再删掉 .old 备份并重新打开新版本。macOS 允许重命名正在运行的 .app，
+    但旧进程没退出时删掉整个旧包、或立刻开新实例，都会让旧窗口卡在
+    「正在安装更新」，所以备份要留到旧进程全退出为止。
+    """
     platform = platform or current_platform()
     zip_path = Path(zip_path)
     if platform == "macos":
         bundle = Path(app_path) if app_path else _current_macos_bundle()
         if bundle is None or not bundle.exists():
             raise UpdateError("找不到当前的应用包，只能在打包后的应用里自动更新")
+        target_info = _read_bundle_info(bundle)
         extract_dir = zip_path.parent / "extracted"
         shutil.rmtree(extract_dir, ignore_errors=True)
         _extract_zip(zip_path, extract_dir)
@@ -342,6 +567,22 @@ def apply_update(
             if not candidates:
                 raise UpdateError("更新包里没有 .app")
             new_app = candidates[0]
+        if version is not None:
+            new_info = _read_bundle_info(new_app)
+            if not new_info:
+                raise UpdateError("更新包里缺少 Info.plist，拒绝安装")
+            new_id = str(new_info.get("CFBundleIdentifier") or "")
+            target_id = str(target_info.get("CFBundleIdentifier") or "")
+            if new_id and target_id and new_id != target_id:
+                raise UpdateError("更新包的应用标识与当前应用不一致，拒绝安装")
+            new_version = str(new_info.get("CFBundleShortVersionString") or "")
+            if new_version != version:
+                raise UpdateError(
+                    f"更新包版本号不对：期望 {version}，实际 {new_version or '未知'}"
+                )
+        if not os.access(str(bundle.parent), os.W_OK):
+            raise UpdateError(f"没有写入权限，请手动把更新包替换到 {bundle}")
+        gui_pids = _macos_gui_pids(bundle) if relaunch else []
         backup = bundle.with_name(bundle.name + ".old")
         shutil.rmtree(backup, ignore_errors=True)
         try:
@@ -357,19 +598,45 @@ def apply_update(
                 pass
             raise UpdateError(f"替换应用失败：{err}") from err
         if relaunch:
-            _relaunch_macos_after_exit(bundle)
+            if result_path is not None:
+                result_path = Path(result_path)
+                try:
+                    result_path.parent.mkdir(parents=True, exist_ok=True)
+                    result_path.unlink()
+                except OSError:
+                    pass
+            script_path = zip_path.parent / "relaunch.sh"
+            script = build_macos_relaunch_script(
+                bundle,
+                backup,
+                zip_path.parent,
+                daemon_pid=wait_pid,
+                gui_pids=gui_pids,
+                result_path=result_path,
+                version=version,
+                open_command=open_command,
+            )
+            try:
+                script_path.write_text(script, encoding="utf-8")
+                os.chmod(script_path, 0o700)
+            except OSError:
+                _relaunch_macos_after_exit(bundle)
+                shutil.rmtree(backup, ignore_errors=True)
+                return bundle
+            if not _spawn_macos_relaunch(script_path):
+                _relaunch_macos_after_exit(bundle)
+                shutil.rmtree(backup, ignore_errors=True)
+            return bundle
         shutil.rmtree(backup, ignore_errors=True)
         return bundle
 
     if platform == "windows":
         if app_path is not None:
             exe = Path(app_path)
-        elif getattr(sys, "frozen", False):
-            exe = Path(sys.executable)
         else:
-            exe = None
+            exe = _windows_update_target()
         if exe is None or not exe.exists():
-            raise UpdateError("找不到当前程序，只能在打包后的应用里自动更新")
+            raise UpdateError("找不到界面程序 SuperDownloadManager.exe，请手动替换更新包")
         extract_dir = zip_path.parent / "extracted"
         shutil.rmtree(extract_dir, ignore_errors=True)
         try:

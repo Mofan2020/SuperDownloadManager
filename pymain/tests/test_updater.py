@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import plistlib
+import subprocess
+import time
 import zipfile
 from pathlib import Path
 
@@ -60,6 +64,16 @@ def _zip_bytes(files: dict[str, bytes]) -> bytes:
         for name, data in files.items():
             zf.writestr(name, data)
     return buf.getvalue()
+
+
+def _info_plist(version: str, bundle_id: str = "com.skyc8266.superdownloadmanager") -> bytes:
+    return plistlib.dumps(
+        {
+            "CFBundleIdentifier": bundle_id,
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": "1",
+        }
+    )
 
 
 def _info(payload: bytes, *, sha_url: str | None = "https://example.invalid/x.sha256") -> updater.UpdateInfo:
@@ -215,6 +229,102 @@ class TestApplyUpdate:
         assert str(exe) in script
         assert "start" in script
 
+    def test_windows_scheme_command_parses_quoted_exe(self, tmp_path: Path) -> None:
+        exe = tmp_path / "SuperDownloadManager.exe"
+        exe.write_bytes(b"gui")
+        assert updater._parse_windows_exe_from_command(
+            f'"{exe}" "%1"'
+        ) == exe
+        assert updater._parse_windows_exe_from_command(f"{exe} %1") == exe
+        assert updater._parse_windows_exe_from_command("") is None
+
+    def test_macos_relaunch_waits_for_gui_and_backend_before_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        apps = tmp_path / "Applications"
+        apps.mkdir()
+        bundle = apps / "SuperDownloadManager.app"
+        (bundle / "Contents").mkdir(parents=True)
+        (bundle / "Contents" / "Info.plist").write_bytes(_info_plist("2.5.3"))
+        (bundle / "Contents" / "old.txt").write_text("old", encoding="utf-8")
+        work = tmp_path / "work"
+        work.mkdir()
+        zip_path = work / MAC_ZIP
+        zip_path.write_bytes(
+            _zip_bytes(
+                {
+                    "SuperDownloadManager.app/Contents/Info.plist": _info_plist("2.5.4"),
+                    "SuperDownloadManager.app/Contents/MacOS/SuperDownloadManager": b"new-binary",
+                }
+            )
+        )
+        result = tmp_path / "update-result.txt"
+        gui = subprocess.Popen(["/bin/sleep", "0.4"])
+        backend = subprocess.Popen(["/bin/sleep", "0.9"])
+        try:
+            monkeypatch.setattr(updater, "_macos_gui_pids", lambda _bundle: [gui.pid])
+            updater.apply_update(
+                zip_path,
+                platform="macos",
+                app_path=bundle,
+                relaunch=True,
+                wait_pid=backend.pid,
+                result_path=result,
+                version="2.5.4",
+                open_command="/bin/echo",
+            )
+            assert (bundle / "Contents/MacOS/SuperDownloadManager").read_bytes() == b"new-binary"
+            assert (apps / "SuperDownloadManager.app.old").exists()
+            assert not result.exists(), "看门狗要等旧 GUI 和后端都退出才开始收尾"
+            deadline = time.monotonic() + 8
+            while not result.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert result.exists(), f"看门狗没有写出结果：{result}"
+            text = result.read_text(encoding="utf-8")
+            assert "status=success" in text and "version=2.5.4" in text
+            assert not (apps / "SuperDownloadManager.app.old").exists()
+            assert not work.exists(), "看门狗收尾时应清掉临时工作目录"
+        finally:
+            for proc in (gui, backend):
+                proc.kill()
+                proc.wait()
+
+    def test_macos_update_rejects_wrong_version_before_replacing(self, tmp_path: Path) -> None:
+        bundle = tmp_path / "SuperDownloadManager.app"
+        (bundle / "Contents").mkdir(parents=True)
+        (bundle / "Contents" / "Info.plist").write_bytes(_info_plist("2.5.3"))
+        (bundle / "Contents" / "old.txt").write_text("old", encoding="utf-8")
+        zip_path = tmp_path / MAC_ZIP
+        zip_path.write_bytes(
+            _zip_bytes(
+                {
+                    "SuperDownloadManager.app/Contents/Info.plist": _info_plist("2.5.4"),
+                    "SuperDownloadManager.app/Contents/MacOS/SuperDownloadManager": b"new-binary",
+                }
+            )
+        )
+        with pytest.raises(updater.UpdateError, match="版本号"):
+            updater.apply_update(
+                zip_path, platform="macos", app_path=bundle, relaunch=False, version="2.5.5"
+            )
+        assert (bundle / "Contents" / "old.txt").read_text(encoding="utf-8") == "old"
+
+    def test_quit_after_update_waits_before_exit_when_no_callback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sdm.gui.bridge import GuiBridge
+
+        bridge = GuiBridge()
+        bridge.on_quit = None
+        bridge.RESTART_EXIT_DELAY = 0.15
+        exits: list[int] = []
+        monkeypatch.setattr("sdm.gui.bridge.os._exit", lambda code: exits.append(code))
+        started = time.monotonic()
+        bridge._quit_after_update()
+        elapsed = time.monotonic() - started
+        assert exits == [0]
+        assert elapsed >= 0.12, "远程 GUI 需要时间收到 restarting 事件"
+
     def test_unsupported_platform(self, tmp_path: Path) -> None:
         with pytest.raises(updater.UpdateError, match="不支持"):
             updater.apply_update(tmp_path / "x.zip", platform="linux", relaunch=False)
@@ -269,8 +379,12 @@ class TestBridgeWiring:
         )
         monkeypatch.setattr(updater, "check_for_update", lambda *a, **k: info)
         monkeypatch.setattr(updater, "download_update", lambda *a, **k: tmp_path / MAC_ZIP)
-        applied: list[Path] = []
-        monkeypatch.setattr(updater, "apply_update", lambda zip_path, **k: applied.append(zip_path))
+        applied: list[tuple[Path, dict]] = []
+        monkeypatch.setattr(
+            updater,
+            "apply_update",
+            lambda zip_path, **kwargs: applied.append((zip_path, kwargs)),
+        )
         quit_called: list[bool] = []
         bridge.on_quit = lambda: quit_called.append(True)
 
@@ -279,7 +393,10 @@ class TestBridgeWiring:
         assert bridge._update_thread is not None
         bridge._update_thread.join(timeout=5)
         assert not bridge._update_thread.is_alive()
-        assert applied == [tmp_path / MAC_ZIP]
+        assert applied and applied[0][0] == tmp_path / MAC_ZIP
+        assert applied[0][1]["version"] == "2.4.0"
+        assert applied[0][1]["wait_pid"] == os.getpid()
+        assert applied[0][1]["result_path"].name == "update-result.txt"
         assert quit_called == [True]
         assert bridge.get_update_state()["stage"] == "restarting"
 

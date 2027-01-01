@@ -20,6 +20,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -596,7 +597,13 @@ class GuiBridge:
                 info, staging, ignore_ssl=ignore_ssl, progress=_progress
             )
             self._set_update_state(stage="installing", progress=100.0)
-            updater.apply_update(zip_path, relaunch=True)
+            updater.apply_update(
+                zip_path,
+                relaunch=True,
+                wait_pid=os.getpid(),
+                result_path=paths.config_dir() / "update-result.txt",
+                version=info.version,
+            )
             self._set_update_state(stage="restarting")
             self._quit_after_update()
         except Exception as err:
@@ -604,7 +611,13 @@ class GuiBridge:
             self._set_update_state(stage="error", error=str(err))
 
     def _quit_after_update(self) -> None:
-        """新版本已经就位——退出当前进程（新实例由 updater 拉起）。"""
+        """新版本已经就位——退出当前进程（新实例由 updater 拉起）。
+
+        远程前端（Swift / Windows 浏览器前端）是独立进程：restarting 事件
+        广播完立刻 ``os._exit`` 会把事件留在队列里，GUI 收不到就不会退，
+        旧窗口永远停在「正在安装更新」。所以没有进程内退出回调时先等
+        一个宽限期，让 SSE 把事件送出去、GUI 走完自己的退出流程。
+        """
         callback = getattr(self, "on_quit", None)
         if callable(callback):
             try:
@@ -612,6 +625,10 @@ class GuiBridge:
                 return
             except Exception as err:
                 log.debug(CAT_GUI, f"退出回调失败: {err}")
+        delay = float(getattr(self, "RESTART_EXIT_DELAY", 2.5))
+        if delay > 0:
+            log.info(CAT_GUI, f"更新已安装，{delay:.1f} 秒后退出后端进程")
+            time.sleep(delay)
         os._exit(0)
 
     # -- 任务列表 ----------------------------------------------------

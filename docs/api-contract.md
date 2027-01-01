@@ -541,7 +541,7 @@ data: {"kind": "snapshot", "payload": {"app": ..., "tasks": [...], "settings": {
 - `get_translations` 可选参数 `locale`（如 `"zh-Hans"`）；不传沿用设置里的语言。Swift 客户端界面固定中文，设置 schema 的文案统一取 `zh-Hans`。
 - `bootstrap()` 幂等：第一次把设置推给引擎、起计划任务与推送循环，之后只返回快照（`_bootstrapped`）。
 - 终态通知由推送循环的 `_notify_terminal` 发（不依赖 `get_tasks` 轮询），同时发 `task_terminal` 事件与 `notice`。
-- 自动更新每次阶段或进度变化都会广播 `update_state` 事件，payload 是完整状态对象 `{stage, progress, version, error}`；`progress` 是 0–100 的百分比。进入 `restarting` 阶段时额外发一次 `restarting` 事件，客户端收到后退出（新实例由 updater 拉起）。
+- 自动更新每次阶段或进度变化都会广播 `update_state` 事件，payload 是完整状态对象 `{stage, progress, version, error}`；`progress` 是 0–100 的百分比。进入 `restarting` 阶段时额外发一次 `restarting` 事件，客户端收到后退出。后端在没有进程内退出回调时会等待约 2.5 秒再退出，留出事件送达与客户端退出的时间；macOS 的更新收尾由独立脚本在旧 GUI 与旧后端都退出后清理备份并重新打开新版本，结果写入配置目录的 `update-result.txt`。
 - 分类接口：`get_categories()` 返回 `[{id, name, folder, extensions, builtin}]`（按显示顺序，默认七个内置分类）；`save_category(category)` 传 `id` 修改已有分类（内置分类也可改名称、文件夹、扩展名），不传 `id` 新建自定义分类（id 为 `custom-<8位十六进制>`），扩展名冲突或文件夹非法时返回 `{ok:false,error}`；`delete_category(id)` 删除分类，`other` 是未匹配文件的兜底分类不能删除；`restore_default_categories()` 还原内置分类并删除自定义分类。成功修改会广播 `categories_updated` 事件。配置存 `config_dir()/categories.json`，之后新建任务的分类判断与落盘目录都用新定义。
 - 剪贴板候选保存在后端；`clipboard_candidate` / `clipboard_dismissed` 广播给所有界面，Windows 用独立小窗口（`clipboard.html`）、macOS 用独立 SwiftUI Window 确认。
 - 客户端：`pymain/sdm/gui/remote_bridge.py`（Windows，pywebview `js_api`，动态 `setattr` 转发 `API_METHODS`；pywebview 的 `get_functions` 用 `dir(instance)` 枚举，动态属性可见）、`macos/SDM/APIClient.swift`（URLSession `bytes(for:)` 读 SSE，断线 1s 重连）、`pymain/sdm/cli/sdmdm.py`。
