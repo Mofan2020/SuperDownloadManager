@@ -7,7 +7,7 @@
 
 - **是什么**：IDM 对标的下载管理器。Python 版（`pymain/`，包名 `sdm`）+ 浏览器扩展
   （`Extensions/`）接管浏览器下载，pywebview 做界面，支持 Windows 与 macOS。
-- **当前版本**：v2.5.2（`pymain/sdm/version.py` 是唯一事实源）。
+- **当前版本**：v2.5.3（`pymain/sdm/version.py` 是唯一事实源）。
 - **Swift 版已全部并入 main 并删除**，仓库里只剩 `pymain/` 与 `Extensions/`。
   早期 Swift 版的决策记录还留着（很多行为的由来在那里），代码在 git 历史里。
 - **不支持 Linux**，也没有支持计划。
@@ -2713,3 +2713,26 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 后端：新增 `tests/test_custom_categories.py`（8 条：默认分类、内置修改与缓存失效、扩展名冲突、自定义分类判定、删除/恢复、校验、bridge 往返与事件、油猴令牌注入）与 `tests/test_updater.py::test_update_progress_emits_state_and_restarting_events`。`pytest -q` 全量退出码 0（新增 9 条包含在内）；`ruff check .` 在 0.12.12 与 0.17.8 下均通过；8 个 `pymain/tests/*.mjs` 脚本全部退出码 0。
 - Swift：`xcodebuild` Debug `BUILD SUCCEEDED`。`AppModel` 探针连接真实 daemon（17962）：内置 `video` 改名「影片」/文件夹 `Movies`、新增自定义分类（`custom-…`，文件夹 `Ebooks`）、扩展名冲突拒绝、`other` 删除被拒、删除自定义分类后剩 7 项、恢复默认后回到「视频 / Video」。用本机支持 Range 的 HTTP 服务按自定义分类创建下载任务，落盘目录含 `Ebooks`，`get_task_detail` 返回 46 个分片，Swift `TaskChunk` 解析出 `elapsed_seconds=0.29`、平均速率与完成状态。
 - 未验证：真机点击「下载并安装更新」到自动重启的完整链路（会替换应用并退出，无法在测试环境实际触发）；真机语言切换后重启的实际界面语言（Swift 客户端界面文案目前固定中文）；Windows 真实界面（本机为 macOS）；真实 Tampermonkey 中在 127.0.0.1 页面的注入行为。
+
+## v2.5.3 · 动态分片最小可拆粒度按 max_chunks 计算（2027-01-01）
+
+### 根因
+
+`DynamicPlanner._min_split_size()` 用 `remaining_total // self.target` 当最小可拆大小，`split_largest()` 要求 `remaining >= 2 × min_split`。分片数涨到连接数（默认 32）且各片大小接近平均时，每片剩余量约为 `remaining_total / 32`，恰好小于 `2 × remaining_total / 32`，`split_largest()` 从此永远返回 `None`。先下完的 worker 拆不出新活，只能空等慢连接（例如 TLS 握手或 TTFB 较慢的连接）上的分片；进度条整段停住，线程详情里除了已完成的分片之外只剩 0 字节的分片，界面按 `bytes_done > 0` 判断就把它们全显示成「排队中」。
+
+24 MiB / 32 线程 / `max_chunks=128` 时最清楚：32 片各 768 KiB，旧 `min_split = 24 MiB // 32 = 768 KiB`，每片都满足 `768 KiB < 2 × 768 KiB`，32 片之后一片都拆不动。
+
+### 改动
+
+- `range_planner._min_split_size()` 的除数从 `self.target` 改成 `self.strategy.max_chunks`，与「目标分片数不是硬上限」一致；硬地板 64KB 与 `min_chunk_size` 夹取不变。
+- `download_flow._prepare_planner()` 在 `use_range=False`（单流回退）时用 `replace(self.strategy, max_chunks=1)` 构造规划器。单流只能有一片，否则拆片后每个请求都收到完整文件，长度校验报「服务器无视了 Range」。
+- `get_task_detail` 的每个分片新增 `state`（`completed` / `downloading` / `queued`）；`_notify_chunk_progress` 按规划器的 inflight 集合与 `Chunk.complete` 给出真实状态，Swift `TaskChunk.statusText/statusKind` 与 Windows `app.js` 的 `chunkStatusKind` 优先使用它，旧后端没有该字段时仍按 `bytes_done` 回退。
+- 版本 2.5.3（`version.py`、`pyproject.toml`、四个扩展 manifest、`macos/project.yml`），`BUILD_NUMBER=20`。
+
+### 验证
+
+- 新增 `tests/test_engine_spec.py::test_min_split_size_scales_with_max_chunks_not_target`：24 MiB / target=32 / max_chunks=128，拆到 32 片后 `split_largest()` 仍能切出第 33 片；旧实现返回 `None`。
+- 新增 `tests/test_chunk_elapsed.py::test_chunk_state_marks_inflight_zero_byte_chunk_as_downloading`：`mark_inflight` 后 0 字节即报 `downloading`，`queued` 与 `completed` 转换正确。
+- 确定性复现（本地 HTTP 服务器，24 MiB，32 连接，前 20 条连接延迟 2.2 秒发响应头）：修复前总耗时 9.42 秒、首次字节后最长停滞 2.06 秒，停滞点线程为 13 完成 / 19 个 0 字节（`chunks=32`）；修复后总耗时 7.28 秒，分片数 89，尾段仍有 1.48 秒等待 19 条慢连接剩余小片。GitHub Release 24 MiB 实测：修复前（安装的 v2.5.2）8.3 MiB 处停 3.18 秒（12 完成 / 20 个 0 字节，`chunks=32`）；修复后源码 daemon 8.33 秒完成，首字节后无 ≥0.5 秒停滞，`chunks` 从 33 涨到 91，快照中 32 个分片为 `downloading`（含 29 个 0 字节分片）、1 个 `queued`。
+- `pytest tests -q` 全量退出码 0（3 skipped）；`ruff check .` 在 0.12.12 与 0.17.8 下全过；8 个 `tests/*.mjs` 全过；`xcodebuild` Debug `BUILD SUCCEEDED`。
+- 未验证：真机 GUI 中该版本的线程详情状态与整段下载观感；Windows 真实界面（本机为 macOS）。

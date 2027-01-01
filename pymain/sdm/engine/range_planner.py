@@ -427,9 +427,18 @@ class DynamicPlanner:
         固定 1MB 的话，下载到 90% 之后每个分片都不到 2MB，一片都
         拆不动，末尾只能剩一两条连接在磨。
 
-        缩放规则：按「剩余总量 / 目标分片数」算出平均每片该多大，
-        再夹在硬地板和策略上限（`min_chunk_size`）之间。剩得越少，
-        切得越细——这正是末尾需要的。
+        缩放规则：按「剩余总量 / 分片硬上限（`max_chunks`）」算出
+        平均每片该多大，再夹在硬地板和策略上限（`min_chunk_size`）
+        之间。剩得越少，切得越细——这正是末尾需要的。
+
+        **除数必须是 `max_chunks`，不能是连接数 `target`。**
+        拿 `target` 算的话，分片数一旦达到连接数、各片大小又接近
+        平均，每片的剩余量就恰好小于 `2 × (剩余总量 / target)`——
+        `split_largest()` 永远返回 `None`。表现是：连接数到齐后
+        多出来的空闲 worker 没有新分片可接，慢连接拖住的那部分
+        字节只能干等，进度条卡住，线程列表里全是「已完成」和
+        「排队中」。分片数要多于连接数（有富余分片可分给空闲
+        连接），最小可拆粒度必须按硬上限来算。
 
         硬地板是 `min(min_split_bytes, min_chunk_size)`——**不能是
         绝对的 64KB**。策略自己把 `min_chunk_size` 调小的时候（小
@@ -439,7 +448,7 @@ class DynamicPlanner:
         remaining_total = sum(chunk.remaining for chunk in self._chunks.values())
         if remaining_total <= 0:
             return self._floor_split_size()
-        adaptive = remaining_total // max(1, self.target)
+        adaptive = remaining_total // max(1, self.strategy.max_chunks)
         capped = min(adaptive, self.strategy.min_chunk_size)
         return max(capped, self._floor_split_size())
 
@@ -498,6 +507,11 @@ class DynamicPlanner:
     def inflight_count(self) -> int:
         with self._lock:
             return len(self._inflight)
+
+    def inflight_ids(self) -> set[int]:
+        """当前正在传输的分片 id 快照。"""
+        with self._lock:
+            return set(self._inflight)
 
     def bytes_done(self) -> int:
         with self._lock:

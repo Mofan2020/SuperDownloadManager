@@ -1217,6 +1217,7 @@ class DownloadEngine:
                 "end": chunk.end,
                 "size": chunk.size,
                 "bytes_done": chunk.bytes_done,
+                "state": "completed" if chunk.complete else "queued",
             })
         return states
 

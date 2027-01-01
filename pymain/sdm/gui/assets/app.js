@@ -1128,6 +1128,20 @@ function renderBanner() {
 
 // ============ 详情抽屉 ============
 
+// 分片的真实状态：后端给了 state（completed / downloading / queued）就用它，
+// 没给（旧后端）才退回按已下字节猜。按字节猜会把「已发请求、还没收到第一个
+// 字节」的分片显示成「排队中」。
+function chunkStatusKind(c) {
+  const s = c && c.state;
+  if (s === "completed") return "done";
+  if (s === "downloading") return "downloading";
+  if (s === "queued") return "pending";
+  const size = Number(c.size || 0);
+  const done = Number(c.bytes_done || 0);
+  if (size > 0 && done >= size) return "done";
+  return done > 0 ? "downloading" : "pending";
+}
+
 // 分块进度可视化：一条横杠，一段一个分片，按完成度上色。
 function renderChunkSegments(chunks) {
   const wrap = el("div", { class: "chunk-segments" });
@@ -1141,12 +1155,13 @@ function renderChunkSegments(chunks) {
     //
     // 光靠一条彩色进度条看不出「哪个分片卡住了」「哪个特别慢」——
     // 悬停给出：状态、已下字节、耗时、速率。
+    const st = chunkStatusKind(c);
     const elapsed = c.elapsed_seconds;
     const rate = elapsed > 0 && done > 0 ? done / elapsed : null;
     const bits = [
       `#${c.id}`,
-      size > 0 && done >= size ? t("taskDetailChunkDone")
-        : (done > 0 ? t("taskDetailChunkDownloading") : t("taskDetailChunkPending")),
+      st === "done" ? t("taskDetailChunkDone")
+        : (st === "downloading" ? t("taskDetailChunkDownloading") : t("taskDetailChunkPending")),
       `${fmtSize(done)} / ${fmtSize(size)}`,
     ];
     if (elapsed != null) bits.push(`${t("taskDetailChunkElapsed")} ${fmtChunkElapsed(elapsed)}`);
@@ -1415,7 +1430,7 @@ function renderDetail() {
     ]);
     const tbody = el("tbody");
     visible.forEach((c) => {
-      const st = c.bytes_done >= c.size ? "done" : (c.bytes_done > 0 ? "downloading" : "pending");
+      const st = chunkStatusKind(c);
       // **卡住的分片：整行标出来。**
       //
       // 判据是「距上次写入超过 15 秒」——分片下载中但长时间没进

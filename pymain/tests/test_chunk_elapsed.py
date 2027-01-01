@@ -122,6 +122,9 @@ def test_flow_reports_elapsed_seconds_for_each_chunk(tmp_path: Path) -> None:
 
     assert seen, "一次都没上报过分片状态"
     for state in seen:
+        assert state.get("state") in {"completed", "downloading", "queued"}, (
+            f"分片状态缺真实 state：{state}"
+        )
         assert "elapsed_seconds" in state, (
             f"分片状态里没有 elapsed_seconds：{state}"
         )
@@ -131,6 +134,54 @@ def test_flow_reports_elapsed_seconds_for_each_chunk(tmp_path: Path) -> None:
                 f"已完成的分片必须有耗时：{state}"
             )
             assert state["elapsed_seconds"] >= 0
+
+
+def test_chunk_state_marks_inflight_zero_byte_chunk_as_downloading(
+    tmp_path: Path,
+) -> None:
+    """已经拿到连接、还没收到第一个字节的分片是 downloading，不是 queued。
+
+    界面以前只看 `bytes_done > 0` 判断「下载中」，TLS 握手慢或者服务器
+    TTFB 慢的时候整屏分片都被显示成「排队中」，看着像调度器没派活。
+    """
+    from sdm.engine.range_planner import DynamicPlanner
+
+    flow = DownloadFlow(
+        url="http://example.invalid/x.bin",
+        destination=tmp_path / "x.bin",
+        strategy=RangeStrategy(),
+        chunk_count=2,
+        initial_connections=2,
+    )
+    planner = DynamicPlanner(
+        RangeStrategy(),
+        content_length=4096,
+        initial_chunks=2,
+        target_chunks=2,
+    )
+    flow._planner = planner
+    snapshots: list[list[dict]] = []
+    flow.on_chunk_progress = lambda states: snapshots.append(states)
+    flow._notify_chunk_progress()
+    assert [s["state"] for s in snapshots[-1]] == ["queued", "queued"]
+
+    planner.mark_inflight(0)
+    flow._notify_chunk_progress()
+    by_id = {s["id"]: s for s in snapshots[-1]}
+    assert by_id[0]["bytes_done"] == 0
+    assert by_id[0]["state"] == "downloading"
+    assert by_id[1]["state"] == "queued"
+
+    planner.update_progress(0, 1024)
+    flow._notify_chunk_progress()
+    by_id = {s["id"]: s for s in snapshots[-1]}
+    assert by_id[0]["bytes_done"] == 1024
+    assert by_id[0]["state"] == "downloading"
+
+    planner.update_progress(0, 1024)
+    flow._notify_chunk_progress()
+    by_id = {s["id"]: s for s in snapshots[-1]}
+    assert by_id[0]["state"] == "completed"
 
 
 def test_gui_uses_elapsed_seconds_for_the_elapsed_column() -> None:

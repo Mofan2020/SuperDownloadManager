@@ -133,6 +133,31 @@ def test_dynamic_planner_splits_beyond_the_target_for_idle_connections():
     assert planner.chunk_count > 4, "分片数必须能超过目标分片数"
 
 
+def test_min_split_size_scales_with_max_chunks_not_target():
+    """拆到连接数之后还要能继续切，不能因除数是 `target` 就卡住。
+
+    现场（24 MiB / 32 线程）：32 个分片各 768 KiB。旧的
+    `remaining_total // target` 给出 768 KiB 的最小可拆大小，
+    `768 KiB < 2 × 768 KiB`，`split_largest()` 从这一刻起永远
+    返回 None——先下完的 worker 只能空等慢连接，进度条卡住。
+    用 `max_chunks` 做除数后，32 片之后还能切出富余分片。
+    """
+    planner = DynamicPlanner(
+        RangeStrategy(min_chunk_size=1024 * 1024, max_chunks=128),
+        content_length=24 * 1024 * 1024,
+        initial_chunks=1,
+        target_chunks=32,
+    )
+    while planner.chunk_count < 32:
+        assert planner.split_largest() is not None
+    assert planner.chunk_count == 32
+    result = planner.split_largest()
+    assert result is not None, (
+        "分片数刚到连接数就拆不动了——最小可拆大小还在除 target"
+    )
+    assert planner.chunk_count == 33
+
+
 def test_dynamic_planner_stops_when_chunks_get_too_small():
     """剩下的不够再拆一半时就不拆——碎片化没有意义。"""
     planner = DynamicPlanner(

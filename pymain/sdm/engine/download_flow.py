@@ -25,7 +25,7 @@ import hashlib
 import random
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..logging_setup import CAT_ENGINE, CAT_STORE, get_logger
@@ -826,6 +826,13 @@ class DownloadFlow:
         「从头下」。
         """
         session = SessionState.read(self.destination) if use_range else None
+        # 单流模式只能有一片：每个请求都会收到整个文件，拆片会让每片都
+        # 拿到完整内容，比对字节数时直接炸成「服务器无视了 Range」。
+        # 屏蔽拆分的开关是 `max_chunks=1`，不是 `min_split_size`——后者
+        # 按 `max_chunks` 缩放之后对单流分片再也不会自动挡住拆分。
+        planner_strategy = (
+            self.strategy if use_range else replace(self.strategy, max_chunks=1)
+        )
 
         if session is not None:
             if session.url and session.url != self.url and session.url != probe.url:
@@ -875,7 +882,7 @@ class DownloadFlow:
             initial = 1 if not use_range else self.initial_connections
             target = 1 if not use_range else (self.chunk_count or self.strategy.default_chunks)
             planner = DynamicPlanner(
-                self.strategy,
+                planner_strategy,
                 content_length=content_length,
                 initial_chunks=initial,
                 target_chunks=target,
@@ -897,7 +904,7 @@ class DownloadFlow:
             initial = 1 if not use_range else self.initial_connections
             target = 1 if not use_range else (self.chunk_count or self.strategy.default_chunks)
             planner = DynamicPlanner(
-                self.strategy,
+                planner_strategy,
                 content_length=content_length,
                 initial_chunks=initial,
                 target_chunks=target,
@@ -1501,16 +1508,28 @@ class DownloadFlow:
         if planner is not None:
             current = planner.chunks()
             self.planned_chunks = current
+            inflight = planner.inflight_ids()
         else:
             current = self.planned_chunks
+            inflight = set()
         states = []
         for c in current:
+            if c.complete:
+                chunk_state = "completed"
+            elif c.id in inflight:
+                chunk_state = "downloading"
+            else:
+                chunk_state = "queued"
             states.append({
                 "id": c.id,
                 "start": c.start,
                 "end": c.end,
                 "size": c.size,
                 "bytes_done": c.bytes_done,
+                # **真实状态**：已经拿到连接在收字节 = downloading，
+                # 还没轮到它 = queued。以前界面靠 bytes_done 猜，刚
+                # 发出去的请求在收到第一个字节前会显示成「排队中」。
+                "state": chunk_state,
                 # **「耗时」列：真实下载这个分片花了多久。**
                 #
                 # 下完了 = 完整耗时；还在下 = 已经花的时间（会继续涨）。

@@ -150,9 +150,12 @@ def get_task_error(self, task_id: str) -> dict | None
   下载末尾会长出很长的尾巴。
 - **目标分片数 = 连接数，不是分片数的硬上限。** 分片数必须能超过
   连接数，多出来的分片就是给空闲连接准备的活干。
-- 最小可拆大小**随剩余量自适应**：按「剩余总量 / 目标分片数」算出
-  平均每片该多大，夹在硬地板（64KB）和 `min_chunk_size` 之间。
-  剩得越少，切得越细。
+- 最小可拆大小**随剩余量自适应**：按「剩余总量 / 分片硬上限 `max_chunks`」
+  算出平均每片该多大，夹在硬地板（64KB）和 `min_chunk_size` 之间。
+  剩得越少，切得越细。**除数不能用连接数**：分片数刚到连接数、各片
+  大小又接近平均时，`剩余量 < 2 × 剩余总量 / 连接数` 恒成立，拆不动，
+  先下完的 worker 只能空等慢连接。
+- 服务器不支持 Range 的单流模式（`max_chunks=1`）不拆分片。
 - worker 拆不出新分片时**不退出**，改成等新分片（20ms 一轮）——早退
   会让那条连接永久消失。
 - 「找活干」**不占连接名额**；名额只在真正传输时才占。
@@ -248,7 +251,7 @@ etag / content_length 判断「还是不是同一个文件」，共用一个会�
 | `resume_task(task_id)` | | 同上 |
 | `remove_task(task_id, delete_file)` | `delete_file` 决定**已完成的成品**是否删除 | 同上 |
 | `get_tasks(filter)` | `filter` 是 dict，可含 `state` / `category`；`None` = 全部 | 任务数组 |
-| `get_task_detail(task_id)` | | `{"task": {...}, "chunks": [...], "error": {...}|null, "speed_history": [...]}` |
+| `get_task_detail(task_id)` | | `{"task": {...}, "chunks": [...], "error": {...}|null, "speed_history": [...]}`。`chunks` 每项：`id` / `start` / `end` / `size` / `bytes_done` / `state`（`completed` / `downloading` / `queued`，按调度器真实状态）/ `elapsed_seconds` / `idle_seconds` |
 | `set_global_speed_limit(kbps)` | 整数或 `None`（不限速） | `{"ok": bool}` |
 | `get_settings()` | | 设置对象 |
 | `save_settings(obj)` | 设置对象（只改传入的键） | `{"ok": bool}` |

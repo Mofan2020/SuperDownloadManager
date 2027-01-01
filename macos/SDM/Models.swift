@@ -312,12 +312,24 @@ struct TaskChunk: Identifiable {
     }
 
     var statusText: String {
+        switch state {
+        case "completed": return "已完成"
+        case "downloading": return "下载中"
+        case "queued": return "排队中"
+        default: break
+        }
         if length > 0 && doneBytes >= length { return "已完成" }
         if doneBytes > 0 { return "下载中" }
         return "排队中"
     }
 
     var statusKind: String {
+        switch state {
+        case "completed": return "done"
+        case "downloading": return "downloading"
+        case "queued": return "pending"
+        default: break
+        }
         if length > 0 && doneBytes >= length { return "done" }
         if doneBytes > 0 { return "downloading" }
         return "pending"
