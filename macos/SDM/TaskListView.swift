@@ -159,7 +159,7 @@ struct TaskListView: View {
     private var emptyHint: String {
         if !searchText.isEmpty { return "换一个关键词试试。" }
         switch filter {
-        case .downloading: return "添加一个链接，或者从浏览器扩展、油猴脚本把下载交给 SDM。"
+        case .downloading: return "添加一个链接，或者从油猴脚本把下载交给 SDM。"
         case .queued: return "超过同时下载数量的任务会在这里排队。"
         case .paused: return "暂停的任务会出现在这里。"
         case .completed: return "完成的任务会出现在这里。"

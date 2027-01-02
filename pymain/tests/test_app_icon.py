@@ -146,25 +146,21 @@ def test_version_is_consistent():
     )
 
 
-def test_extension_manifest_versions_match():
-    """四个扩展的 manifest 版本要跟 version.py 一致。
+def test_userscript_version_matches():
+    """油猴脚本头部的 @version 要跟 version.py 一致。
 
-    **版本号散在多个文件里，改一处等于没改完。** 扩展版本对不上
-    不会报错——只是用户装扩展时看到的是旧版本号，很难联想到是
-    打包时漏改的。
-
-    以前这条测试只看 version.py 和 pyproject.toml，扩展的 manifest
-    是漏网的——v2.2.1 发版时就差点漏掉。
+    版本号散在多个文件里，改一处等于没改完。脚本 @version 对不上时
+    油猴管理器不会认为有新版本，自动更新形同虚设。
     """
-    import json
+    import re
 
     repo_root = ROOT.parent
-    for name in ("Chrome", "Edge", "Firefox", "Safari"):
-        manifest_path = repo_root / "Extensions" / name / "manifest.json"
-        if not manifest_path.is_file():
-            continue
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest.get("version") == version_mod.__version__, (
-            f"{name} 扩展的版本是 {manifest.get('version')}，"
-            f"跟 version.py（{version_mod.__version__}）对不上"
-        )
+    script = (repo_root / "Extensions" / "userscript" / "sdm-capture.user.js").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"^// @version\s+(\S+)", script, re.M)
+    assert match is not None, "油猴脚本缺少 @version 行"
+    assert match.group(1) == version_mod.__version__, (
+        f"油猴脚本的 @version 是 {match.group(1)}，"
+        f"跟 version.py（{version_mod.__version__}）对不上"
+    )

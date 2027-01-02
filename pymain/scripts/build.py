@@ -211,13 +211,6 @@ TARGETS: list[tuple[str, str, str, list[str], bool, bool]] = [
     ("SuperDownloadManager", "sdm.gui.main", "main", GUI_EXTRA_IMPORTS, True, False),
     ("sdm", "sdm.cli.sdmdm", "run", CLI_EXTRA_IMPORTS, False, False),
     ("sdmd", "sdm.daemon.main", "main", DAEMON_EXTRA_IMPORTS, True, False),
-    # 浏览器原生消息宿主（规格 §3.1）。浏览器按清单里的 path 拉起
-    # 它，通过 stdio 收发 JSON 帧。
-    #
-    # **必须是独立可执行文件**——浏览器拉起的是清单里写死的那个
-    # 路径，不能是 GUI 自己。GUI 每次接管一个下载就得起一个宿主
-    # 进程出来，所以它得是个小东西（不带 GUI 资源）。
-    ("sdmd-native-host", "sdm.ipc.native_host", "main", DAEMON_EXTRA_IMPORTS, False, False),
 ]
 
 #: 辅助产物在 .app 的 Resources/ 下各自待的目录名。
@@ -228,7 +221,6 @@ TARGETS: list[tuple[str, str, str, list[str], bool, bool]] = [
 MACOS_HELPER_DIRS = {
     "sdm": "sdm-cli",
     "sdmd": "sdmd-daemon",
-    "sdmd-native-host": "native-host",
 }
 
 #: macOS 上辅助程序共享 GUI 的 Python runtime 时用的软链目标。
@@ -239,7 +231,7 @@ MACOS_HELPER_DIRS = {
 #: 自己的 bootloader 找的是「可执行文件同级的 _internal/」。
 #:
 #: 所以给辅助程序的 _internal 建一个指向 ../../Frameworks 的**相对**
-#: 软链就行——GUI + CLI + daemon + native host 共用同一份 runtime。
+#: 软链就行——GUI + CLI + daemon 共用同一份 runtime。
 #: 原来三份各带完整 runtime，.app 有 162MB；共享后约 42MB。
 #:
 #: 必须用相对路径：.app 会被拷进 /Applications、塞进 DMG、换机器
@@ -443,7 +435,7 @@ def _smoke_test_swift(app: Path) -> bool:
 
 
 def build_macos() -> bool:
-    """macOS：PyInstaller 打三个 Python helper，Xcode 打 SwiftUI 客户端。"""
+    """macOS：PyInstaller 打两个 Python helper（CLI 与 daemon），Xcode 打 SwiftUI 客户端。"""
     if sys.platform != "darwin":
         print("跳过 macOS 打包：当前不是 macOS")
         return False
@@ -457,7 +449,7 @@ def build_macos() -> bool:
     version, build = read_version()
     t0 = time.time()
 
-    # 1. 三个 Python helper。sdmd 的 runtime 当共享 runtime 用，所以给它
+    # 1. 两个 Python helper（CLI 与 daemon）。sdmd 的 runtime 当共享 runtime 用，所以给它
     #    把其他 helper 需要的隐藏导入也一起收进去。
     for name, module, func, imports, with_assets, _onefile in TARGETS[1:]:
         if name == "sdmd":
@@ -543,7 +535,7 @@ def build_macos() -> bool:
         shutil.rmtree(donor_dest)
     shutil.copytree(shared_dir, donor_dest, symlinks=True)
 
-    for name, dest_name in (("sdm", "sdm-cli"), ("sdmd-native-host", "native-host")):
+    for name, dest_name in (("sdm", "sdm-cli"),):
         src_built = DIST / "macos" / name
         exe = src_built / name
         if not exe.is_file():
@@ -557,7 +549,7 @@ def build_macos() -> bool:
         os.symlink("../sdmd-daemon/_internal", dest / "_internal")
     print("Python helper 已放进 Resources（共享 sdmd runtime）")
 
-    # 5. 安装脚本、AppleScript 字典、浏览器扩展（含油猴脚本）。
+    # 5. 安装脚本、AppleScript 字典、油猴脚本。
     for script_name in ("install.sh", "uninstall.sh"):
         src = ROOT / "scripts" / script_name
         if src.is_file():
@@ -574,15 +566,10 @@ def build_macos() -> bool:
         ext_dest = resources / "extensions"
         if ext_dest.exists():
             shutil.rmtree(ext_dest)
-        shutil.copytree(
-            ext_src,
-            ext_dest,
-            ignore=shutil.ignore_patterns("native-messaging-host"),
-        )
-        names = sorted(p.name for p in ext_dest.iterdir() if p.is_dir())
-        print(f"浏览器扩展已放进 Resources/extensions：{', '.join(names)}")
+        shutil.copytree(ext_src, ext_dest)
+        print("油猴脚本已放进 Resources/extensions/userscript")
     else:
-        print("警告：找不到 Extensions 目录，浏览器接管没有扩展可装")
+        print("警告：找不到 Extensions 目录，实例内没有油猴脚本可提供")
 
     # 6. ad-hoc 签名并验证。
     if not _codesign(app):
@@ -638,12 +625,11 @@ def build_windows() -> bool:
             return False
         print(f"  {name}.exe 完成")
 
-    # CLI/daemon/原生宿主打成 zip
+    # CLI/daemon 打成 zip
     zips: list[tuple[Path, str]] = []
     for name, archive_name in (
         ("sdm", "sdm-cli.zip"),
         ("sdmd", "sdmd-daemon.zip"),
-        ("sdmd-native-host", "sdmd-native-host.zip"),
     ):
         src = win_dist / name
         if not src.is_dir():
@@ -654,27 +640,18 @@ def build_windows() -> bool:
         zips.append((archive, "."))
         print(f"  {archive_name} 完成（{archive.stat().st_size // 1024} KB）")
 
-    # 浏览器扩展也塞进 GUI（onefile 会解到临时目录）。
+    # 油猴脚本也塞进 GUI（onefile 会解到临时目录）。
     #
-    # 用户得能拿到扩展文件——浏览器的「加载已解压的扩展程序」要选
-    # 的就是这个目录。应用的「设置 → 浏览器接管」板块直接从
-    # `sys._MEIPASS/extensions` 里找。
-    #
-    # 先拷一份到暂存目录，把 `native-messaging-host` 剔掉——那是宿主
-    # 清单模板，不是浏览器扩展。`--add-data` 没有「排除子目录」的参数，
-    # 只能先自己拷干净。
+    # `get_userscript_info` / dispatch 服务的 `/userscript.user.js`
+    # 从 `sys._MEIPASS/extensions` 里找脚本。
     ext_src = ROOT.parent / "Extensions"
     if ext_src.is_dir():
         staging = ROOT / "build" / "extensions-staging"
         if staging.exists():
             shutil.rmtree(staging)
-        shutil.copytree(
-            ext_src,
-            staging,
-            ignore=shutil.ignore_patterns("native-messaging-host"),
-        )
+        shutil.copytree(ext_src, staging)
         zips.append((staging, "extensions"))
-        print("  浏览器扩展已打包进 GUI")
+        print("  油猴脚本已打包进 GUI")
 
     # GUI（onefile），带上三个 zip
     entry = build_entrypoint(APP_NAME, "sdm.gui.main", "main")

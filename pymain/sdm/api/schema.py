@@ -26,7 +26,7 @@ def settings_schema() -> dict[str, Any]:
     """完整的设置页 schema。
 
     返回 `{"sections": [{"id", "title_key", "fields": [...], "custom": bool}]}`。
-    `custom: true` 的 section（站点规则、浏览器接管、关于/更新）由客户端
+    `custom: true` 的 section（站点规则、油猴脚本、关于/更新）由客户端
     用自己的界面渲染，不走通用表单。
     """
     defaults = Settings()
@@ -204,8 +204,8 @@ def settings_schema() -> dict[str, Any]:
             "fields": [],
         },
         {
-            "id": "browser_capture",
-            "title_key": "settingsBrowserCaptureTitle",
+            "id": "userscript",
+            "title_key": "settingsUserscript",
             "custom": True,
             "fields": [],
         },

@@ -910,23 +910,6 @@ body.hide-toolbar-labels .btn { width: 29px; padding: 0; }
 .dash-item-time { font-size: 11px; color: var(--text-tertiary); text-align: right; white-space: nowrap; }
 .dash-empty-note { font-size: 12px; color: var(--text-tertiary); padding: 4px 0; }
 
-/* 浏览器接管：扩展装在哪、版本新不新。路径可能很长——要能换行，
-   不能把整行撑破。 */
-.capture-detail {
-  display: flex; flex-direction: column; gap: 3px;
-  margin: 6px 0 0 0; padding-left: 2px;
-}
-.capture-detail-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.capture-detail-label {
-  flex: none; font-size: 11px; color: var(--text-tertiary); min-width: 52px;
-}
-.capture-path {
-  font-family: var(--font-mono); font-size: 10.5px; color: var(--text-secondary);
-  min-width: 0; overflow-wrap: anywhere; word-break: break-all;
-}
-.capture-stale { font-size: 11px; color: var(--warning-strong); font-weight: 600; }
-.capture-fresh { font-size: 11px; color: var(--success); }
-
 /* ============ 模态 ============ */
 .modal-root { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 24px; }
 .modal-root[hidden] { display: none; }

@@ -5,9 +5,9 @@
 
 ## 现状速览
 
-- **是什么**：IDM 对标的下载管理器。Python 版（`pymain/`，包名 `sdm`）+ 浏览器扩展
-  （`Extensions/`）接管浏览器下载，pywebview 做界面，支持 Windows 与 macOS。
-- **当前版本**：v2.5.4（`pymain/sdm/version.py` 是唯一事实源）。
+- **是什么**：IDM 对标的下载管理器。Python 版（`pymain/`，包名 `sdm`）+ 油猴脚本
+  （`Extensions/userscript/`）接管浏览器下载，pywebview 做界面，支持 Windows 与 macOS。
+- **当前版本**：v2.6.0（`pymain/sdm/version.py` 是唯一事实源）。
 - **Swift 版已全部并入 main 并删除**，仓库里只剩 `pymain/` 与 `Extensions/`。
   早期 Swift 版的决策记录还留着（很多行为的由来在那里），代码在 git 历史里。
 - **不支持 Linux**，也没有支持计划。
@@ -15,7 +15,7 @@
 - **两条连接预算**：份额（软上限，多任务按比例分）+ 硬池（硬上限，同时在传的连接数
   永远不超 `parallelism_cap`）。份额下限 4 条。
 - 文档清单：`docs/` 下有 `api-contract.md`、`functional-inventory.md`、`ui-spec.md`、
-  `release.md`、`extension-install.md`。
+  `release.md`。
 - v1.0.x 与 v2.0.0 的状态快照搬到了 [notes-history.md](notes-history.md)。
 
 > **关于文中的「Swift 版」**：那是指项目早期的 macOS 原生版。它的源码已
@@ -2757,3 +2757,58 @@ GUI 启动时没有单实例判断。第二次启动就是完整的第二套 GUI
 - 新增 `test_macos_update_rejects_wrong_version_before_replacing`、`test_quit_after_update_waits_before_exit_when_no_callback`、`test_windows_scheme_command_parses_quoted_exe`，并扩展 `test_start_update_runs_in_background_and_quits` 断言透传 `wait_pid`、`result_path` 与 `version`。
 - `pytest tests -q` 全量退出码 0；`ruff check .` 在 0.12.12 下通过；`xcodebuild` Debug `BUILD SUCCEEDED`。
 - 未验证：真机打包版点击「下载并安装更新」到旧窗口退出、新版本自动打开的完整链路（会替换 `/Applications` 下的应用，本机没有实跑）；Windows 真机。旧版 v2.5.3 及更早版本内置的仍是旧更新器，升级到 v2.5.4 需要手动下载安装一次，之后的应用内更新才走新逻辑。
+
+## v2.6.0 · 移除浏览器扩展接管、油猴脚本自动更新与点击修复（2027-01-02）
+
+### 根因
+
+油猴脚本的点击拦截用 `resolveTarget(event.target)` 找目标，而它先
+`closest("video,audio")` 再 `closest("a[href]")`。任何 `<video>` /
+`<audio>` 元素上的点击（播放、暂停、拖进度条、点击原生控件）都被判成
+可下载目标，脚本在捕获阶段 `preventDefault()` + `stopImmediatePropagation()`
+把点击拿去做下载，视频反而放不出来。悬停按钮本来就该是媒体元素的手动
+入口，点击拦截只该作用于文件链接。
+
+附件嗅探同样把 `video/`、`audio/` 的响应按长度阈值当附件提示：播放器用
+fetch/XHR 拉 HLS/DASH 分片（206 / Content-Range）时每片都会弹
+「发现附件响应」，点下去只能拿到一个切片。
+
+### 改动
+
+- 移除浏览器扩展下载接管：删除 `Extensions/{Chrome,Edge,Firefox,Safari}`、
+  `Extensions/native-messaging-host/`、`docs/extension-install.md`、
+  `sdm/ipc/{browser_capture,extension_store,native_host}.py` 以及对应测试；
+  `bootstrap.py` 不再安装原生消息宿主，`build.py` 不再打 `sdmd-native-host`；
+  设置页与 macOS 设置页移除扩展列表、扩展目录、扩展管理页入口。
+- 新增 `sdm/ipc/pair_token.py`（配对令牌存取与校验，沿用
+  `browser_pair_token` 键与存档文件名）与 `sdm/ipc/userscript.py`（脚本定位、
+  读取、占位符注入，兼容源码/ macOS .app / Windows onefile）。
+- dispatch 服务新增 `GET /userscript.user.js`：无 token 或占位符返回原始脚本
+  （不含凭据），带正确 token 返回注入当前 token 的版本，错误 token 返回 401。
+- 油猴脚本：`@updateURL` / `@downloadURL` 指向
+  `http://127.0.0.1:7955/userscript.user.js?token=__SDM_PAIR_TOKEN__`，
+  `@version` 与 `version.py` 对齐；运行开始时把注入的 token 写进 GM 存储，
+  自动更新覆盖脚本后不会丢令牌。
+- 油猴脚本点击拦截只认 `a[href]`（有 `download` 属性或路径扩展名命中），
+  目标位于 `video,audio` 内一律放行；媒体元素保留悬停按钮入口。
+  `responseLooksLikeFile` 跳过 206 / Content-Range 与 `.m3u8/.mpd/.ts/.m4s`
+  等流媒体路径；`video/`、`audio/` 类型还要求 URL 本身像下载文件。
+- 设置页 section id 从 `browser_capture` 改为 `userscript`；i18n 删除 31 个
+  `browserCapture*` 键，补 `userscriptToken*` / `userscriptAutoUpdateHint` 等键。
+- 版本 2.6.0（`version.py`、`pyproject.toml`、`macos/project.yml`、油猴脚本
+  `@version`），`BUILD_NUMBER=22`。
+
+### 验证
+
+- `pytest tests`（933 条，5 skipped）退出码 0；`ruff check .` 通过（0.12.12）；
+  8 个 `tests/test_*_js.mjs` 全部退出码 0，新增
+  `test_userscript_js.mjs` 用 Node vm 跑真脚本：点视频不拦截、视频内覆盖链接
+  不拦截、zip 链接照常派单、206 视频分段不弹提示、附件响应仍弹提示。
+- 新增 `tests/test_userscript.py`：令牌生成/镜像/重置、脚本 `@version` 与
+  `@updateURL`/`@downloadURL`、注入替换、dispatch 端点（原始/注入/错误 token/
+  占位符）、`get_userscript_info` / `save_userscript`、移除的扩展方法不在
+  API 白名单与桥接层。
+- `xcodebuild -project SDM.xcodeproj -scheme SDM -configuration Debug`：
+  `BUILD SUCCEEDED`。
+- 未验证：真 Tampermonkey 里自动更新与真实站点的视频播放点击（需要真浏览
+  器与真实站点）；Windows 真机界面与打包。

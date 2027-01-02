@@ -55,17 +55,11 @@ const State = {
   // 分片表刚出现就没了。跟 taskErrors / speedHistory 一样，按
   // taskId 单独存。
   taskChunks: {},
-  // 浏览器接管的现状（配对 token、扩展目录、各浏览器装没装）。
-  // null = 还没问过后端。
-  browserCapture: null,
   // 油猴脚本信息（get_userscript_info 的返回值）。null = 还没问过后端。
   userscript: null,
   // 仪表盘统计（后端 get_dashboard_stats() 的返回值）。
   // null = 还没取到 / 取不到——界面显示「暂无数据」。
   dashboard: null,
-  // 扩展安装结果：browser id -> {path, updated}。
-  // 装完把扩展装到哪了要让人看见，不然用户只能自己去翻目录。
-  browserInstalls: {},
   // 自动更新：检查结果与下载/安装进度。
   // **放在 State 里，不放在 DOM 里**——设置页会因为别的设置变化重画，
   // 挂在节点上的进度文字会被抹掉。
@@ -2143,8 +2137,8 @@ function renderSettings() {
   // 站点规则
   wrap.appendChild(renderSiteRulesSection());
 
-  // 浏览器接管
-  wrap.appendChild(renderBrowserCaptureSection());
+  // 油猴脚本
+  wrap.appendChild(renderUserscriptSection());
 
   // 启动
   wrap.appendChild(el("div", { class: "setting-section" }, [
@@ -2305,19 +2299,60 @@ function renderSiteRulesSection() {
 }
 
 
-function buildUserscriptBlock() {
+function renderUserscriptSection() {
   const info = State.userscript;
+  const title = el("div", { class: "setting-section-title", text: t("settingsUserscript") });
+  const card = el("div", { class: "card" });
+
+  if (!info) {
+    card.appendChild(el("div", { class: "setting-section-hint", text: t("userscriptLoading") }));
+    return el("div", { class: "setting-section" }, [title, card]);
+  }
+  if (!info.available) {
+    card.appendChild(el("div", { class: "setting-section-hint", text: t("userscriptUnavailable") }));
+    return el("div", { class: "setting-section" }, [title, card]);
+  }
+
+  // -- 配对令牌 ------------------------------------------------------
+  const tokenInput = el("input", {
+    class: "input", type: "text", readonly: true, value: info.token || "",
+    style: "font-family:var(--mono,monospace)",
+  });
+  const copyTokenBtn = el("button", {
+    class: "btn btn-sm", type: "button",
+    onclick: async () => {
+      const token = info.token || "";
+      try {
+        await navigator.clipboard.writeText(token);
+        toast(t("userscriptTokenCopied"));
+      } catch (err) {
+        // webview 里剪贴板可能被拒。退一步：把令牌选中让用户自己拷。
+        tokenInput.select();
+        toast(t("userscriptTokenCopyFailed"), "err");
+      }
+    },
+  }, [icon("copy"), el("span", { text: t("userscriptTokenCopy") })]);
+
+  const resetBtn = el("button", {
+    class: "btn btn-sm", type: "button",
+    onclick: async () => {
+      const res = await api()?.reset_pair_token();
+      if (!res?.ok) { toast(res?.error || t("commonFailed"), "err"); return; }
+      toast(t("userscriptTokenResetDone"));
+      await refreshUserscript();
+    },
+  }, [icon("refresh"), el("span", { text: t("userscriptTokenReset") })]);
+
+  card.appendChild(el("div", { class: "field", style: "margin-top:14px" }, [
+    el("label", { class: "field-label", text: t("userscriptToken") }),
+    el("div", { class: "field-row" }, [tokenInput, copyTokenBtn, resetBtn]),
+    el("div", { class: "field-hint", text: t("userscriptTokenHint") }),
+  ]));
+
+  // -- 油猴脚本 ------------------------------------------------------
   const wrap = el("div", { class: "field", style: "margin-top:18px" });
   wrap.appendChild(el("label", { class: "field-label", text: t("userscriptTitle") }));
   wrap.appendChild(el("div", { class: "field-hint", text: t("userscriptHint") }));
-  if (!info) {
-    wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("userscriptLoading") }));
-    return wrap;
-  }
-  if (!info.available) {
-    wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("userscriptUnavailable") }));
-    return wrap;
-  }
   const copyBtn = el("button", {
     class: "btn btn-sm", type: "button",
     onclick: async () => {
@@ -2341,182 +2376,10 @@ function buildUserscriptBlock() {
   }, [icon("download"), el("span", { text: t("userscriptSave") })]);
   wrap.appendChild(el("div", { class: "field-row", style: "margin-top:8px" }, [copyBtn, saveBtn]));
   wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("userscriptTokenNote") }));
-  return wrap;
-}
+  wrap.appendChild(el("div", { class: "field-hint", style: "margin-top:4px", text: t("userscriptAutoUpdateHint") }));
+  card.appendChild(wrap);
 
-function renderBrowserCaptureSection() {
-  const info = State.browserCapture;
-  const card = el("div", { class: "card" });
-
-  // 数据还没到（第一次进设置页）就先占个位，refreshBrowserCapture
-  // 拿到数据后会 render() 重画。
-  if (!info) {
-    card.appendChild(el("div", { class: "setting-section-hint", text: t("browserCaptureLoading") }));
-    return el("div", { class: "setting-section" }, [
-      el("div", { class: "setting-section-title", text: t("settingsBrowserCapture") }),
-      card,
-    ]);
-  }
-  if (info.error) {
-    card.appendChild(el("div", { class: "setting-section-hint", text: t("browserCaptureUnavailable") }));
-    return el("div", { class: "setting-section" }, [
-      el("div", { class: "setting-section-title", text: t("settingsBrowserCapture") }),
-      card,
-    ]);
-  }
-
-  card.appendChild(el("div", { class: "setting-section-hint", text: t("browserCaptureExplanation") }));
-
-  // -- 配对 token ----------------------------------------------------
-  //
-  // Safari 没有原生消息宿主，只能靠手动粘 token 配对；Chrome /
-  // Firefox 装了宿主就自动配对，这个输入框对它们没用——但放在一起
-  // 用户不用分辨「哪个浏览器要粘」。
-  const tokenInput = el("input", {
-    class: "input", type: "text", readonly: true, value: info.token || "",
-    style: "font-family:var(--mono,monospace)",
-  });
-  const copyBtn = el("button", {
-    class: "btn btn-sm", type: "button",
-    onclick: async () => {
-      const token = info.token || "";
-      try {
-        await navigator.clipboard.writeText(token);
-        toast(t("browserCaptureCopied"));
-      } catch (err) {
-        // webview 里剪贴板可能被拒。退一步：把 token 选中让用户自己拷。
-        tokenInput.select();
-        toast(t("browserCaptureCopyFailed"), "err");
-      }
-    },
-  }, [icon("copy"), el("span", { text: t("browserCaptureCopy") })]);
-
-  const resetBtn = el("button", {
-    class: "btn btn-sm", type: "button",
-    onclick: async () => {
-      const res = await api()?.reset_pair_token();
-      if (!res?.ok) { toast(res?.error || t("commonFailed"), "err"); return; }
-      toast(t("browserCaptureResetDone"));
-      await refreshBrowserCapture();
-    },
-  }, [icon("refresh"), el("span", { text: t("browserCaptureReset") })]);
-
-  card.appendChild(el("div", { class: "field", style: "margin-top:14px" }, [
-    el("label", { class: "field-label", text: t("browserCaptureToken") }),
-    el("div", { class: "field-row" }, [tokenInput, copyBtn, resetBtn]),
-    el("div", { class: "field-hint", text: t("browserCaptureTokenHint") }),
-  ]));
-
-  // -- 油猴脚本（不用装扩展的接管方式） ------------------------------
-  card.appendChild(buildUserscriptBlock());
-
-  // -- 每个浏览器一行 ------------------------------------------------
-  const browsers = Array.isArray(info.browsers) ? info.browsers : [];
-  browsers.forEach((b) => {
-    // 「打开扩展目录」**永远显示**。
-    //
-    // 原来按 extension_dir 有没有来决定显不显示——扩展还没装上的
-    // 浏览器就少一个按钮，用户看着像「这个浏览器不支持」。
-    // 按钮常在：点一下不管装没装都有明确反馈（装到哪了 / 为什么装不上）。
-    const buttons = [];
-    buttons.push(el("button", {
-      class: "btn btn-sm", type: "button",
-      onclick: async () => {
-        // 先装/更新扩展。装了才知道装到哪了——路径要给用户看见。
-        const res = await api()?.install_browser_extension?.(b.id);
-        if (res && res.ok) {
-          State.browserInstalls[b.id] = { path: res.path || "", updated: !!res.updated };
-          toast(res.updated ? t("browserCaptureUpdated") : t("browserCaptureInstallDone"));
-          // 装完重新读一次状态——「有新版本」的提示要跟着消失。
-          await refreshBrowserCapture();
-        } else if (res) {
-          // 装不上就把原因说清楚，别再往下调打开目录——
-          // 目录多半也不存在，两个错叠在一起更看不懂。
-          toast(res.message || t("commonFailed"), "err");
-          return;
-        }
-        // 目录还是打开一下——用户点这个按钮就是想看扩展在哪。
-        const opened = await api()?.open_browser_extension_folder(b.id);
-        if (opened && !opened.ok) toast(opened.error || t("browserCaptureFolderMissing"), "err");
-      },
-    }, [icon("folder"), el("span", { text: t("browserCaptureOpenFolder") })]));
-    if (b.extensions_url) {
-      buttons.push(el("button", {
-        class: "btn btn-sm", type: "button",
-        onclick: async () => {
-          const res = await api()?.open_browser_extensions_page(b.id);
-          if (!res?.ok) toast(res?.error || t("commonFailed"), "err");
-        },
-      }, [icon("external"), el("span", { text: t("browserCaptureOpenPage") })]));
-    }
-
-    const hints = [];
-    hints.push(b.auto_capture ? t("browserCaptureAuto") : t("browserCaptureManualOnly"));
-    if (!b.needs_manual_pairing) {
-      hints.push(b.native_host ? t("browserCaptureHostReady") : t("browserCaptureHostMissing"));
-    }
-
-    card.appendChild(el("div", { class: "setting-toggle", style: "margin-top:14px" }, [
-      el("div", { class: "setting-toggle-text" }, [
-        el("div", { class: "setting-toggle-label" }, [
-          el("span", { text: b.label }),
-          el("span", {
-            class: "badge " + (b.installed ? "badge-completed" : "badge-queued"),
-            style: "margin-left:8px",
-          }, [
-            icon(b.installed ? "check" : "x"),
-            el("span", { text: b.installed ? t("browserCaptureInstalled") : t("browserCaptureNotInstalled") }),
-          ]),
-        ]),
-        el("div", { class: "setting-toggle-hint", text: hints.join(" · ") }),
-      ]),
-      el("div", { style: "display:flex;gap:8px;flex:none" }, buttons),
-    ]));
-
-    // 扩展装在哪、版本新不新。用户问「装到哪了」的时候不用自己去翻目录。
-    const installed = State.browserInstalls[b.id] || {};
-    const detailRows = [];
-    if (b.persistent_dir) {
-      detailRows.push(el("div", { class: "capture-detail-row" }, [
-        el("span", { class: "capture-detail-label", text: t("browserCapturePersistentDir") }),
-        el("span", { class: "capture-path", text: b.persistent_dir }),
-      ]));
-    }
-    if (installed.path) {
-      detailRows.push(el("div", { class: "capture-detail-row" }, [
-        el("span", { class: "capture-detail-label", text: t("browserCaptureInstallPath") }),
-        el("span", { class: "capture-path", text: installed.path }),
-      ]));
-    }
-    if (b.needs_update) {
-      detailRows.push(el("div", { class: "capture-detail-row" }, [
-        el("span", { class: "capture-detail-label", text: t("browserCaptureVersion") }),
-        el("span", { class: "capture-stale", text: t("browserCaptureUpdateAvailable") }),
-      ]));
-    } else if (b.installed) {
-      detailRows.push(el("div", { class: "capture-detail-row" }, [
-        el("span", { class: "capture-detail-label", text: t("browserCaptureVersion") }),
-        el("span", { class: "capture-fresh", text: t("browserCaptureUpToDate") }),
-      ]));
-    }
-    if (detailRows.length) {
-      card.appendChild(el("div", { class: "capture-detail" }, detailRows));
-    }
-
-    // Safari 的安装流程跟别的浏览器完全不同（开发者模式 + 未签名），
-    // 得单独把步骤写出来，不能让用户去猜。
-    if (b.id === "safari") {
-      card.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("browserCaptureSafariSteps") }));
-      card.appendChild(el("div", { class: "field-hint", style: "margin-top:6px", text: t("browserCaptureTemporaryNote") }));
-    }
-  });
-
-  card.appendChild(el("div", { class: "field-hint", style: "margin-top:12px", text: t("browserCaptureReloadHint") }));
-
-  return el("div", { class: "setting-section" }, [
-    el("div", { class: "setting-section-title", text: t("settingsBrowserCapture") }),
-    card,
-  ]);
+  return el("div", { class: "setting-section" }, [title, card]);
 }
 
 // ============ 自动更新 ============
@@ -3256,9 +3119,8 @@ function setView(view) {
   if (view === "dashboard") refreshDashboard();
   if (view === "history") refreshHistory();
   if (view === "schedule") refreshSchedules();
-  // 浏览器接管的状态要扫扩展目录、查 pluginkit，不便宜——
-  // 只在切到设置页时拉一次，别每次 render 都去问后端。
-  if (view === "settings") { refreshBrowserCapture(); refreshUserscript(); }
+  // 只在切到设置页时拉一次油猴脚本信息，别每次 render 都去问后端。
+  if (view === "settings") { refreshUserscript(); }
   render();
 }
 
@@ -3345,18 +3207,8 @@ async function refreshSchedules() {
   if (s) State.schedules = s;
 }
 
-// 拉浏览器接管状态。
-//
-// 失败时也把结果写进 State（带 error），这样设置页能显示
-// 「读取失败」而不是一直转圈。
-async function refreshBrowserCapture() {
-  const res = await api()?.get_browser_capture_info();
-  if (res) {
-    State.browserCapture = res;
-    if (State.view === "settings") render();
-  }
-}
-
+// 拉油猴脚本信息（脚本内容、配对令牌、端口）。
+// 设置页显示与重置令牌后的刷新都走这里。
 async function refreshUserscript() {
   const res = await api()?.get_userscript_info?.();
   if (res) {

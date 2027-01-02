@@ -414,41 +414,6 @@ def _add_to_user_path(directory: Path) -> dict:
     return {"ok": True, "reason": "installed", "in_path": True}
 
 
-def install_native_host(resources: Path) -> dict:
-    """把浏览器原生消息宿主装上（规格 §3.1）。
-
-    浏览器按「原生消息宿主清单」里的 `path` 拉起宿主进程。清单要
-    写到各个浏览器的 NativeMessagingHosts 目录里——那是**用户级**
-    目录，不需要管理员权限。
-
-    装不上不影响下载功能（扩展还有回环 HTTP 那条通道），所以失败
-    只返回状态，不抛。
-    """
-    host_bin = resources / "native-host" / "sdmd-native-host"
-    if not host_bin.is_file():
-        return {"ok": False, "reason": "bundle_missing_host", "path": ""}
-    try:
-        from ..ipc.native_host import install_native_host as install
-
-        written = install(host_bin)
-        return {"ok": True, "reason": "installed", "path": str(written[0]) if written else ""}
-    except Exception as err:
-        return {"ok": False, "reason": f"install_failed: {err}", "path": ""}
-
-
-def install_native_host_windows(executable: Path) -> dict:
-    """Windows 版本：宿主 exe 已经解出来了，装清单即可。"""
-    if not executable.is_file():
-        return {"ok": False, "reason": "host_missing", "path": ""}
-    try:
-        from ..ipc.native_host import install_native_host as install
-
-        written = install(executable)
-        return {"ok": True, "reason": "installed", "path": str(written[0]) if written else ""}
-    except Exception as err:
-        return {"ok": False, "reason": f"install_failed: {err}", "path": ""}
-
-
 def _zip_signature(archive: Path) -> str:
     """zip 的「这一份是哪一份」指纹：应用版本 + 大小 + 文件名。
 
@@ -528,7 +493,6 @@ def _ensure_windows() -> dict:
         "platform": "win32",
         "cli": {"ok": False, "reason": "not_bundle", "path": "", "in_path": False},
         "daemon": {"ok": False, "reason": "not_bundle", "path": ""},
-        "native_host": {"ok": False, "reason": "not_bundle", "path": ""},
         "url_scheme": {"ok": False, "reason": "not_bundle"},
     }
     if not getattr(sys, "frozen", False):
@@ -541,7 +505,6 @@ def _ensure_windows() -> dict:
     runtime = layout["runtime"]
     cli_zip = Path(meipass) / "sdm-cli.zip"
     daemon_zip = Path(meipass) / "sdmd-daemon.zip"
-    host_zip = Path(meipass) / "sdmd-native-host.zip"
     task = "SuperDownloadManagerDaemon"
 
     def _stop_running_daemon() -> None:
@@ -579,20 +542,6 @@ def _ensure_windows() -> dict:
             "reason": "daemon_extract_failed",
             "path": str(layout["daemon_exe"]),
         }
-    # 原生消息宿主（规格 §3.1）。浏览器按清单里的 path 拉起它，
-    # 解不出来就装不了清单——但这不影响下载功能，所以失败只记
-    # 下来，不中断启动。
-    host_exe: Path | None = None
-    if _extract_zip_once(host_zip, runtime / "sdmd-native-host", stop=_stop_running_daemon):
-        candidate = runtime / "sdmd-native-host" / "sdmd-native-host.exe"
-        if candidate.is_file():
-            host_exe = candidate
-    result["native_host"] = {"ok": host_exe is not None, "path": str(host_exe or "")}
-    if host_exe is not None:
-        # 装清单（浏览器按清单里的 path 拉起宿主）。
-        installed = install_native_host_windows(host_exe)
-        result["native_host"] = installed
-
     cli_exe = layout["cli_exe"]
     daemon_exe = layout["daemon_exe"]
 
@@ -712,14 +661,13 @@ def ensure_installed() -> dict:
     macOS `.app` 的 `Contents/Resources`，Windows 的 onefile 里没有这么个
     目录，它返回 `None`。以前平台判断写在它后面，于是 Windows 上永远直接
     return——`:func:`_ensure_windows` 是**死代码**，CLI 的 shim、PATH、
-    daemon 计划任务、原生消息宿主一个都没装上，而且一句错误都不报：用户只
+    daemon 计划任务一个都没装上，而且一句错误都不报：用户只
     是发现终端里没有 `sdm` 这个命令。
     """
     result = {
         "platform": sys.platform,
         "cli": {"ok": False, "reason": "not_bundle", "path": "", "in_path": False},
         "daemon": {"ok": False, "reason": "not_bundle", "path": ""},
-        "native_host": {"ok": False, "reason": "not_bundle", "path": ""},
     }
     if _is_windows():
         return _ensure_windows()
@@ -731,9 +679,6 @@ def ensure_installed() -> dict:
     if _is_macos():
         result["cli"] = install_cli(resources)
         result["daemon"] = register_daemon(resources)
-        # 浏览器原生消息宿主（规格 §3.1）。装不上不影响下载——
-        # 扩展还有回环 HTTP 那条通道，只是多一次手动配对。
-        result["native_host"] = install_native_host(resources)
     elif _is_windows():
         result = _ensure_windows()
     return result

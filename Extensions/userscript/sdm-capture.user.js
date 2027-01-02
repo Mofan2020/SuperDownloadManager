@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         SDM 下载接管 (Super Download Manager)
 // @namespace    https://github.com/Mofan2020/SuperDownloadManager
-// @version      1.0.1
+// @version      2.6.0
 // @description  把网页上的文件链接、音视频和附件响应交给 Super Download Manager 下载，不用安装浏览器扩展。
 // @author       Skyc8266
 // @match        *://*/*
 // @run-at       document-start
+// @updateURL    http://127.0.0.1:7955/userscript.user.js?token=__SDM_PAIR_TOKEN__
+// @downloadURL  http://127.0.0.1:7955/userscript.user.js?token=__SDM_PAIR_TOKEN__
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -23,13 +25,13 @@
 // 手工安装（例如从文件复制粘贴到油猴）时，填写配对令牌有两种方式：
 //   1. 直接改下面【用户配置】里的 SDM_PAIR_TOKEN，把配对令牌粘贴进引号；
 //   2. 点油猴菜单里的「设置 SDM 配对令牌」输入一次。
-// 配对令牌在 SDM 设置页「浏览器接管」里复制。
+// 配对令牌在 SDM 设置页「油猴脚本」里复制。
 
 (function () {
   "use strict";
 
   // ======================== 用户配置 ========================
-  // 【必填】SDM 设置页「浏览器接管」里的配对令牌，粘贴到下面引号中间。
+  // 【必填】SDM 设置页「油猴脚本」里的配对令牌，粘贴到下面引号中间。
   // 通过 SDM 的「复制脚本」或「保存脚本文件」导出的脚本会自动填好这一行。
   const SDM_PAIR_TOKEN = "__SDM_PAIR_TOKEN__";
 
@@ -54,8 +56,8 @@
         sent: "✓ 已交给 SDM",
         failed: "✗ SDM 没收到",
         noToken:
-          "还没有配对令牌。请先点「确定」把 SDM 设置页「浏览器接管」里的配对令牌粘贴进来；也可以取消后点油猴菜单「设置 SDM 配对令牌」，或直接修改脚本顶部的 SDM_PAIR_TOKEN。",
-        tokenPrompt: "粘贴 SDM 设置页「浏览器接管」里的配对令牌：",
+          "还没有配对令牌。请先点「确定」把 SDM 设置页「油猴脚本」里的配对令牌粘贴进来；也可以取消后点油猴菜单「设置 SDM 配对令牌」，或直接修改脚本顶部的 SDM_PAIR_TOKEN。",
+        tokenPrompt: "粘贴 SDM 设置页「油猴脚本」里的配对令牌：",
         appOffline: "SDM 没有在运行（连不上本机 7955）。先打开 SDM 再试。",
         menuToken: "设置 SDM 配对令牌",
         menuPort: "设置 SDM 端口（当前 7955）",
@@ -75,8 +77,8 @@
         sent: "✓ Sent to SDM",
         failed: "✗ SDM did not accept it",
         noToken:
-          "No pairing token yet. Click OK and paste the token from SDM Settings → Browser capture; or cancel and use the userscript menu → Set SDM pairing token, or edit SDM_PAIR_TOKEN at the top of the script.",
-        tokenPrompt: "Paste the pairing token from SDM Settings → Browser capture:",
+          "No pairing token yet. Click OK and paste the token from SDM Settings → Userscript; or cancel and use the userscript menu → Set SDM pairing token, or edit SDM_PAIR_TOKEN at the top of the script.",
+        tokenPrompt: "Paste the pairing token from SDM Settings → Userscript:",
         appOffline: "SDM is not running (cannot reach local port 7955). Open SDM and try again.",
         menuToken: "Set SDM pairing token",
         menuPort: "Set SDM port (currently 7955)",
@@ -132,6 +134,17 @@
     const stored = String(storeGet("token", "") || "");
     if (stored) return stored;
     return validInjectedToken();
+  }
+
+  // 注入进脚本的令牌落一份进 GM 存储，自动更新覆盖脚本后仍然有效。
+  function rememberInjectedToken() {
+    try {
+      if (String(storeGet("token", "") || "")) return;
+      const injected = validInjectedToken();
+      if (injected) storeSet("token", injected);
+    } catch (err) {
+      /* 忽略 */
+    }
   }
 
   function getPort() {
@@ -384,6 +397,15 @@
     return /^https?:\/\//i.test(url || "");
   }
 
+  function isStreamPath(url) {
+    try {
+      const parsed = new URL(url, location.href);
+      return /\.(m3u8|mpd|ts|m4s|cmfv|cmfa)$/i.test(parsed.pathname);
+    } catch (err) {
+      return false;
+    }
+  }
+
   function looksLikeDownloadUrl(url) {
     try {
       const parsed = new URL(url, location.href);
@@ -399,6 +421,16 @@
     const media = node.closest("video,audio");
     if (media) return media;
     return node.closest("a[href]");
+  }
+
+  function resolveLinkTarget(node) {
+    if (!node || !node.closest) return null;
+    return node.closest("a[href]");
+  }
+
+  function mediaAncestor(node) {
+    if (!node || !node.closest) return null;
+    return node.closest("video,audio");
   }
 
   function payloadForTarget(target) {
@@ -417,6 +449,7 @@
         (target.querySelector && target.querySelector("source") && target.querySelector("source").src) ||
         "";
       if (!isHttpUrl(src)) return null;
+      if (isStreamPath(src)) return null; // 流媒体清单/切片交给播放器，SDM 下不了
       return { url: src, referer: location.href };
     }
     return null;
@@ -435,6 +468,14 @@
       return Boolean(payload && payload.url);
     }
     return false;
+  }
+
+  function isLinkCandidate(target) {
+    if (!target || target.tagName !== "A") return false;
+    const href = target.href || "";
+    if (!isHttpUrl(href)) return false;
+    if (target.hasAttribute("download")) return true;
+    return looksLikeDownloadUrl(href);
   }
 
   // -- 悬停按钮 ------------------------------------------------------
@@ -469,8 +510,12 @@
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.altKey) return; // Alt 是逃生舱：放行给浏览器
     if (event.target && event.target.closest && event.target.closest("#__sdm_userscript_host__")) return;
-    const target = resolveTarget(event.target);
-    if (!isCandidates(target)) return;
+    // **媒体元素上的点击是播放/暂停/拖进度条，不是下载。**
+    // 以前 resolveTarget 先找 closest("video,audio")，点一下播放按钮
+    // 就被当成下载链接拦走，视频反而放不出来。媒体只走悬停按钮。
+    if (mediaAncestor(event.target)) return;
+    const target = resolveLinkTarget(event.target);
+    if (!isLinkCandidate(target)) return;
     const payload = payloadForTarget(target);
     if (!payload) return;
     const token = getToken();
@@ -507,14 +552,24 @@
     return headers[name] || headers[name.toLowerCase()] || "";
   }
 
-  function responseLooksLikeFile(headers, url) {
+  function responseLooksLikeFile(headers, url, status) {
+    // 206 与带 Content-Range 的是分段响应：HLS / DASH 播放器拉切片
+    // 时每次都这样回，弹「发现附件响应」会刷屏，点下去也只能拿到一个切片。
+    if (status === 206) return false;
     const disposition = headerValue(headers, "content-disposition");
     if (/attachment/i.test(disposition)) return true;
+    if (headerValue(headers, "content-range")) return false;
+    if (isStreamPath(url)) return false;
     const type = headerValue(headers, "content-type");
     if (!SNIFF_TYPES.test(type)) return false;
     const length = parseInt(headerValue(headers, "content-length"), 10);
-    if (!isNaN(length) && length >= SNIFF_MIN_BYTES) return true;
-    return looksLikeDownloadUrl(url);
+    const bigEnough = !isNaN(length) && length >= SNIFF_MIN_BYTES;
+    if (/^(video|audio)\//i.test(type)) {
+      // 媒体响应只有 URL 本身看起来就是可下载文件时才提示——
+      // 播放器用 fetch 拉一段视频数据不该被当成附件。
+      return bigEnough && looksLikeDownloadUrl(url);
+    }
+    return bigEnough || looksLikeDownloadUrl(url);
   }
 
   function offerSniffedUrl(url) {
@@ -557,7 +612,7 @@
           try {
             promise.then((response) => {
               try {
-                if (response && response.headers && responseLooksLikeFile(response.headers, url)) {
+                if (response && response.headers && responseLooksLikeFile(response.headers, url, response.status)) {
                   offerSniffedUrl(response.url || url);
                 }
               } catch (err) {
@@ -589,7 +644,7 @@
                 const headers = {
                   get: (name) => this.getResponseHeader(name),
                 };
-                if (responseLooksLikeFile(headers, this.__sdmUrl)) {
+                if (responseLooksLikeFile(headers, this.__sdmUrl, this.status)) {
                   offerSniffedUrl(this.responseURL || this.__sdmUrl);
                 }
               } catch (err) {
@@ -659,6 +714,7 @@
   }
 
   function boot() {
+    rememberInjectedToken();
     registerMenus();
     if (!document.documentElement) return;
     ensureUi();

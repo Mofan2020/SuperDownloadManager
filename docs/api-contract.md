@@ -1,6 +1,6 @@
 # 跨模块接口契约（v2.1）
 
-这份文件是**并行开发的唯一真源**。引擎层、UI 层、浏览器接管层、系统集成层
+这份文件是**并行开发的唯一真源**。引擎层、UI 层、浏览器派单层、系统集成层
 各自独立开发，靠这份契约对齐。任何一方改接口，先改这里。
 
 对应规格：DeepSeek 整理的《下载管理器规格文档》§1 引擎 / §2 UI / §3 浏览器接管
@@ -296,123 +296,33 @@ window.sdmEvent(kind, payload)
 
 ---
 
-## 4. 浏览器接管（`sdm/ipc/native_host.py` + `Extensions/`）
+## 4. 浏览器派单（油猴脚本）
 
-### 4.1 传输
+v2.6.0 起移除了浏览器扩展与 Native Messaging 宿主，浏览器接管只保留油猴脚本。
 
-规格 §3.1 要求 **Native Messaging**。主通道是 Chrome 的
-**4 字节小端长度前缀 + JSON** 帧格式，走 stdio。
-
-- 应用 ID：`com.skyc8266.superdownloadmanager`
-- 主机清单：`Extensions/native-messaging-host/com.skyc8266.superdownloadmanager.json`
-- 安装位置：
-  - macOS Chrome：`~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
-  - macOS Chromium：`~/Library/Application Support/Chromium/NativeMessagingHosts/`
-  - macOS Edge：`~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/`
-  - macOS Firefox：`~/Library/Application Support/Mozilla/NativeMessagingHosts/`
-  - Windows Chrome：`%LOCALAPPDATA%\Google\Chrome\User Data\NativeMessagingHosts\`
-  - Windows Edge：`%LOCALAPPDATA%\Microsoft\Edge\User Data\NativeMessagingHosts\`
-  - Windows Firefox：`%APPDATA%\Mozilla\NativeMessagingHosts\`
-- 清单里的 `path` 指向安装目录下的启动脚本（macOS `.command` 风格的 sh 脚本，
-  Windows `.cmd`），脚本转调打包好的 `sdmd-native-host` 可执行文件。
-
-**HTTP 通道保留**（`127.0.0.1:7955`），但必须：带 Pair Token、
-拒绝 `blob:` / `data:`、支持 POST 体、把 referer / cookie / UA 传下去。
-
-### 4.2 Pair Token（规格 §3.1.2）
-
-- 首次配对时本地生成 32 字节随机 token，存 `settings.browser_pair_token`。
-- 扩展第一次连接时发送 `{"op": "pair"}`，应用把 token 返回给扩展，
-  扩展存进 `browser.storage.local`。
-- 之后每条消息带 `{"op": "add", "token": "<token>", ...}`。
-- 应用侧不匹配就拒绝，返回 `{"ok": false, "error": "unauthorized"}`。
-
-### 4.3 消息格式
-
-```json
-{"op": "pair"}
-{"op": "add", "token": "...", "url": "https://...", "filename": "a.zip",
- "referer": "https://page", "cookie": "...", "user_agent": "...",
- "method": "GET", "post_data": null}
-```
-
-`op` 取值：`pair` / `add` / `ping`。
-
-响应：
-
-```json
-{"ok": true, "task_id": "..."}
-{"ok": false, "error": "...", "error_category": "..."}
-```
-
-### 4.4 扩展行为（规格 §3.1）
-
-1. **下载开始前取消浏览器原生下载**：`chrome.downloads.onDeterminingFilename`
-   里 `return {cancel: true}`，同时用 `chrome.webRequest` 监听请求拿
-   Cookie / UA / POST 体。
-2. **逃生舱**：按住 `Alt`（macOS `Option`）点击时不接管。
-3. **不支持的协议**：`blob:` / `data:` 直接放行给浏览器，**不接管**，
-   也不能取消浏览器下载（否则用户会丢文件）。
-4. 必须支持的浏览器：**Chrome / Edge / Firefox**（Chromium 系用
-   `background.service_worker`，Firefox 用 `background.scripts`）。
-5. **Safari**：Web Extension，手动「发送到下载器」（右键菜单 + 工具栏按钮），
-   不做自动拦截。UI 里必须标注**试验性**，首次启用时说明「可能不适用于
-   所有网站，需要在 Safari 设置里手动启用扩展」。
-
-### 4.4.1 Chrome / Edge 的扩展 ID 必须固定
-
-宿主清单里的 `allowed_origins` 要跟扩展的 origin **精确一致**，否则
-Chrome 直接拒绝拉起宿主。而「加载已解压的扩展程序」装出来的扩展，
-ID 默认是按**目录路径**算的哈希——换个机器、换个目录就变了。
-
-所以 Chrome / Edge 的 manifest 里写死一把公钥（`key` 字段），
-扩展 ID 由公钥算出来，恒定：
-
-```
-扩展 ID = SHA256(公钥 DER 字节) 的前 32 个十六进制位，每个位 0-f 映射成 a-p
-```
-
-当前值 `bangcjehjdodcpfekmnkfmbeffcclpih`，定义在
-`sdm/ipc/native_host.py:CHROMIUM_EXTENSION_ID`。**换公钥 = 所有装好的
-宿主清单全部失效**，有一条测试盯着两边是否一致。
-
-Firefox 不需要这一步：它的扩展 ID 是 manifest 里
-`browser_specific_settings.gecko.id` 自己定的，宿主清单用
-`allowed_extensions` 授权。
-
-### 4.5 用户界面：设置页的「浏览器接管」板块
-
-**扩展不能只躺在源码仓库里。** 用户得能拿到扩展文件、知道装没装、
-知道 Safari 为什么要手动粘 token。设置页新增板块：
-
-| 元素 | 数据来源 | 说明 |
-|---|---|---|
-| 配对 token | `browser_pair_token` | 可复制、可**重新生成**（重新生成 = 旧 token 立刻作废） |
-| 扩展目录 | 打包版 `Resources/extensions/<浏览器>`；源码版仓库根 `Extensions/` | 可在访达/资源管理器里打开 |
-| 装没装 | 扫各浏览器的扩展目录读 manifest 名字；Safari 走 `pluginkit` | 按 manifest 的**名字**认，不按扩展 ID |
-| 安装入口 | 浏览器自己的扩展管理页 | Safari 没有这一项 |
-
-桥接层接口（`GuiBridge`）：
-
-- `get_browser_capture_info()` → `{token, extension_root, browsers[], host_browsers[]}`
-- `reset_pair_token()` → 新 token（旧 token 立刻作废）
-- `open_browser_extension_folder(browser_id)` → 在文件管理器里打开扩展目录
-- `open_browser_extensions_page(browser_id)` → 打开浏览器的扩展管理页
-
-判定「装没装」的逻辑在 `sdm/ipc/browser_capture.py`，**只读**：
-它只回答「现在是什么状态」，安装动作全在 GUI 层（用户点了才做）。
-
-**Safari 必须手动配对**：Safari 没有 Chrome 那种原生消息宿主，只能走
-回环 HTTP 通道——而回环通道**不开 `/pair`**（那个端口带着
-`Access-Control-Allow-Origin: *`，把 token 暴露给网页等于打开
-「谁都能往下载器塞任务」的门）。所以 Safari 的扩展选项页和弹窗里
-都要有 token 输入框。
-
-**Safari 不签名**：本项目没有 Apple Developer Program 账号，走 Apple 官方的
-「未签名的临时扩展」路径（设置 → 高级 → 显示网页开发者功能；
-设置 → 开发者 → 允许未签名的扩展；设置 → 开发者 → 添加临时扩展…）。
-平台限制必须在 UI 和文档里如实标注：退出 Safari 重置、临时扩展最长
-24 小时、Safari 只能手动派单。
+- **派单通道**：`POST http://127.0.0.1:7955/add`（`sdm/ipc/dispatch_server.py`）。
+  请求体字段：`url`、`filename`、`referer`、`cookie`、`user_agent`、`method`、`post_data`。
+  令牌走 `X-SDM-Token` 请求头（也接受 query 的 `token` 或 `Authorization: Bearer`），
+  必须与配对令牌匹配（常数时间比较）。不代表「已配对」时一律 `401 {error: not_paired|unauthorized}`。
+  非 http(s) 协议回 `400 {error: unsupported_scheme}`；脚本收到后必须放行给浏览器。
+  响应带 `Access-Control-Allow-Origin: *`（任意网页都能发请求，所以 token 必须校验）。
+- **配对令牌**（`sdm/ipc/pair_token.py`）：32 字节随机（`secrets.token_urlsafe`），
+  存 `config_dir()/browser_pair_token` 并镜像到设置文件的 `browser_pair_token` 键；
+  读取时设置文件优先，存档兜底。`reset_pair_token()` 立刻作废旧令牌。
+- **脚本端点**：`GET /userscript.user.js`。
+  不带 token 或 `token=__SDM_PAIR_TOKEN__` 时返回原始脚本（不含任何凭据）；
+  带正确 token 时返回把 `__SDM_PAIR_TOKEN__` 替换为当前令牌的脚本；
+  带错误 token 返回 `401`。脚本头部的 `@updateURL` / `@downloadURL` 指向该地址，
+  `@version` 与 `version.py` 一致，供油猴管理器自动更新。
+- **接口**：
+  - `get_userscript_info()` → `{ok, available, path, filename, script, token, port}`，
+    `script` 已注入当前配对令牌；
+  - `save_userscript(directory)` 把注入后的脚本写到目标目录；
+  - `reset_pair_token()` → `{ok, token}`。
+- **设置页「油猴脚本」**：配对令牌（复制、重置）、复制脚本、保存脚本文件。
+- **脚本行为**：文件链接（`download` 属性或路径扩展名命中下载类型）点击接管、链接与媒体悬停按钮、
+  fetch/XHR 附件响应嗅探。视频、音频元素上的点击不拦截（播放/暂停/拖进度条）；
+  嗅探跳过 `206` / `Content-Range` 分段响应与 `.m3u8/.mpd/.ts/.m4s` 流媒体文件。
 
 ---
 
@@ -475,7 +385,7 @@ CLI 通过 IPC 跟引擎说话。**有两个端点，协议完全一样**（行�
 **GUI 端点把请求丢到引擎的事件循环上跑**（`run_coroutine_threadsafe`）。
 引擎的方法有一半是协程，在别的循环里 await 会直接坏掉。
 
-> 7955 是给浏览器扩展用的回环 HTTP 服务（有 CORS 头、要配对 token），
+> 7955 是给油猴脚本用的回环 HTTP 服务（有 CORS 头、要配对 token），
 > 协议完全不一样，别混。
 
 ---
@@ -487,7 +397,7 @@ max_concurrent_tasks: int = 5        # 同时活跃任务数
 theme: str = "system"                # system | light | dark
 proxy_url: str = ""                  # 全局代理，空 = 不走代理
 proxy_scheme: str = "http"           # http | https | socks4 | socks5
-browser_pair_token: str = ""         # 浏览器配对 token
+browser_pair_token: str = ""         # 油猴脚本配对 token
 initial_connections: int = 2         # 初始连接数（动态分段的起点）
 max_chunk_count: int = 32            # 分片数上限（引擎里强制 ≥ 连接数 × 4）
 network_user_agent: str = ""         # 全局 UA，空 = 用程序内置的默认 UA
@@ -530,9 +440,9 @@ data: {"kind": "snapshot", "payload": {"app": ..., "tasks": [...], "settings": {
 
 ### 7.3 方法白名单（`ServiceBridge.API_METHODS`）
 
-与 §3 的 `GuiBridge` 业务方法同名同参（`api/service.py` 的 `API_METHODS` 共 78 个），按分组：任务（get_tasks/get_task/get_task_detail/get_task_chunks/add_url/create_task/pause_task/resume_task/cancel_task/retry_task/remove_task/pause_all/resume_all/clear_completed/move_task/set_task_options/set_task_proxy/set_task_speed_limit/relink_task/probe_url/get_status_summary/get_dashboard_stats/get_speed_history/compute_checksum/delete_file/open_file/reveal_in_finder/open_source_url/copy_to_clipboard/get_task_error/get_default_dir/get_logs/get_log_file_path/open_log_in_console）、设置（get_settings/get_settings_schema/save_settings/update_settings/set_language/set_global_proxy/set_global_speed_limit/set_clipboard_monitor/set_open_at_login/sync_open_at_login + bootstrap）、计划任务（get_schedules/add_schedule/remove_schedule）、站点规则（get_site_rules/add_site_rule/remove_site_rule/clear_site_rules）、分类（get_categories/save_category/delete_category/restore_default_categories）、历史（get_history/remove_history_entry/clear_history）、剪贴板（get_clipboard_candidate/peek_clipboard_candidate/set_clipboard_candidate/dismiss_clipboard_candidate）、浏览器接管 / 油猴（get_browser_capture_info/reset_pair_token/install_browser_extension/open_browser_extension_folder/open_browser_extensions_page/get_userscript_info/save_userscript）、更新（check_for_update/start_update/get_update_state）、其他（get_app_info/get_translations/notify/request_show_window/ensure_bundle_installed）。
+与 §3 的 `GuiBridge` 业务方法同名同参（`api/service.py` 的 `API_METHODS` 共 74 个），按分组：任务（get_tasks/get_task/get_task_detail/get_task_chunks/add_url/create_task/pause_task/resume_task/cancel_task/retry_task/remove_task/pause_all/resume_all/clear_completed/move_task/set_task_options/set_task_proxy/set_task_speed_limit/relink_task/probe_url/get_status_summary/get_dashboard_stats/get_speed_history/compute_checksum/delete_file/open_file/reveal_in_finder/open_source_url/copy_to_clipboard/get_task_error/get_default_dir/get_logs/get_log_file_path/open_log_in_console）、设置（get_settings/get_settings_schema/save_settings/update_settings/set_language/set_global_proxy/set_global_speed_limit/set_clipboard_monitor/set_open_at_login/sync_open_at_login + bootstrap）、计划任务（get_schedules/add_schedule/remove_schedule）、站点规则（get_site_rules/add_site_rule/remove_site_rule/clear_site_rules）、分类（get_categories/save_category/delete_category/restore_default_categories）、历史（get_history/remove_history_entry/clear_history）、剪贴板（get_clipboard_candidate/peek_clipboard_candidate/set_clipboard_candidate/dismiss_clipboard_candidate）、油猴脚本（reset_pair_token/get_userscript_info/save_userscript）、更新（check_for_update/start_update/get_update_state）、其他（get_app_info/get_translations/notify/request_show_window/ensure_bundle_installed）。
 
-`ensure_bundle_installed` 让打包版后端第一次运行时安装 CLI 软链、LaunchAgent 与原生消息宿主；源码运行时返回 `not_bundle`。
+`ensure_bundle_installed` 让打包版后端第一次运行时安装 CLI 软链与 LaunchAgent；源码运行时返回 `not_bundle`。
 
 生命周期方法 `set_window` / `set_loop` / `start_event_push` 与需要原生对话框的 `choose_directory` 不在 API 里（目录选择由客户端本地做）。新增 bridge 公开方法要同步 `API_METHODS`，漏了就是 `unknown method`。
 

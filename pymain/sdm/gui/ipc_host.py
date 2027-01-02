@@ -15,7 +15,7 @@ daemon，命令照样能加任务（后台下，GUI 打开后看不到而已）�
 - Unix：`sdm-gui.sock` vs `sdmd.sock`
 - Windows：TCP 7957 vs TCP 7956
 
-（7955 是浏览器扩展的 HTTP dispatch 端口，协议完全不一样，
+（7955 是油猴脚本的 HTTP dispatch 端口，协议完全不一样，
 别混。）
 
 **这个端点跟 GUI 走的是同一个引擎。** 处理器把请求丢到引擎自己的

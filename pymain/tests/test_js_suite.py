@@ -34,7 +34,7 @@ MJS_SUITES = [
     HERE / "test_settings_scroll_js.mjs",
     HERE / "test_connecting_js.mjs",
     HERE / "test_category_auto_js.mjs",
-    HERE / "test_browser_capture_js.mjs",
+    HERE / "test_userscript_js.mjs",
     HERE / "test_detail_live_js.mjs",
     HERE / "test_dashboard_js.mjs",
 ]

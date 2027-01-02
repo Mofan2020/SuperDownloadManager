@@ -355,8 +355,6 @@ def test_a_locked_daemon_does_not_take_the_cli_down_with_it(
     (layout["runtime"] / "sdm").mkdir(parents=True)
     layout["cli_exe"].write_bytes(b"MZ")
     monkeypatch.setattr(bootstrap, "windows_install_paths", lambda: layout)
-    monkeypatch.setattr(bootstrap, "install_native_host_windows",
-                        lambda exe: {"ok": True, "path": ""})
     monkeypatch.setattr(bootstrap, "_add_to_user_path",
                         lambda path: {"ok": True, "reason": "installed", "in_path": True})
 

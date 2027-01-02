@@ -72,7 +72,7 @@ class Settings:
     proxy_url: str = ""
     #: 代理协议：http / https / socks4 / socks5。
     proxy_scheme: str = "http"
-    #: 浏览器接管配对 token（契约 §4.2）。空 = 还没配过。
+    #: 油猴脚本配对 token（契约 §4.2）。空 = 还没配过。
     browser_pair_token: str = ""
 
     # 日志

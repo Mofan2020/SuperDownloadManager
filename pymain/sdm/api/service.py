@@ -10,30 +10,15 @@ macOS SwiftUI 都通过 HTTP 调这些方法。
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from ..gui.bridge import GuiBridge
+from ..ipc.userscript import inject_pair_token as _inject_userscript_token
 from ..logging_setup import CAT_GUI, get_logger
 from .events import EventHub
 from .schema import settings_schema
 
 log = get_logger()
-
-#: 油猴脚本里配对令牌的占位符。
-USERSCRIPT_TOKEN_PLACEHOLDER = "__SDM_PAIR_TOKEN__"
-
-
-def _inject_userscript_token(script: str, token: str) -> str:
-    """把脚本里的配对令牌占位符换成真 token。
-
-    token 为空（还没配过对）就原样返回——脚本里留着占位符，用户装完
-    后自己从油猴菜单填令牌。
-    """
-    if not token:
-        return script
-    literal = '"' + USERSCRIPT_TOKEN_PLACEHOLDER + '"'
-    return script.replace(literal, json.dumps(token))
 
 #: 允许通过 HTTP API 调用的方法。
 #:
@@ -61,7 +46,6 @@ API_METHODS: frozenset[str] = frozenset(
         "delete_file",
         "dismiss_clipboard_candidate",
         "get_app_info",
-        "get_browser_capture_info",
         "get_categories",
         "get_clipboard_candidate",
         "get_dashboard_stats",
@@ -83,11 +67,8 @@ API_METHODS: frozenset[str] = frozenset(
         "get_userscript_info",
         "ensure_bundle_installed",
         "get_translations",
-        "install_browser_extension",
         "move_task",
         "notify",
-        "open_browser_extension_folder",
-        "open_browser_extensions_page",
         "open_file",
         "open_log_in_console",
         "open_source_url",
@@ -238,22 +219,16 @@ class ServiceBridge(GuiBridge):
         `script` 里已经把当前配对令牌填进去（占位符替换），复制或另存
         出去就能直接装；`token` 单独给出来给界面显示。
         """
-        from ..ipc import browser_capture, native_host
+        from ..ipc import pair_token, userscript
         from ..version import DISPATCH_PORT
 
-        root = browser_capture.extension_root()
-        path = (root / "userscript" / "sdm-capture.user.js") if root else None
-        script = ""
-        available = bool(path and path.is_file())
-        if available and path is not None:
-            try:
-                script = path.read_text(encoding="utf-8")
-            except OSError as err:
-                log.warning(CAT_GUI, f"读取油猴脚本失败: {err}")
-                available = False
+        path = userscript.userscript_path()
+        source = userscript.read_userscript_source()
+        available = source is not None
+        script = source or ""
         token = ""
         try:
-            token = native_host.load_pair_token()
+            token = pair_token.load_pair_token()
         except Exception as err:
             log.debug(CAT_GUI, f"读取配对 token 失败: {err}")
         if available:
@@ -262,7 +237,7 @@ class ServiceBridge(GuiBridge):
             "ok": True,
             "available": available,
             "path": str(path) if path else "",
-            "filename": "sdm-capture.user.js",
+            "filename": userscript.USERSCRIPT_FILENAME,
             "script": script,
             "token": token,
             "port": DISPATCH_PORT,

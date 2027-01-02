@@ -92,7 +92,7 @@ struct RootView: View {
         case .schedule:
             return model.schedules.isEmpty ? "定时自动开始下载" : "\(model.schedules.count) 个计划"
         case .settings:
-            return "下载、外观与浏览器接管"
+            return "下载、外观与油猴脚本"
         default:
             if let count = model.count(for: model.view) {
                 return "\(count) 个任务"

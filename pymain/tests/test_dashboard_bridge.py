@@ -1,12 +1,8 @@
-"""仪表盘和扩展安装的**后端接线**。
+"""仪表盘的**后端接线**。
 
-前端（app.js）调了两个后端方法：
-- `get_dashboard_stats()` —— 仪表盘的统计数据
-- `install_browser_extension(browser_id)` —— 装/更新扩展到持久目录
-
-**前端先上、后端后补是常态，接缝最容易断。** 这两个方法要是
-不存在，前端不会报错——仪表盘只是永远显示「暂无数据」，扩展安装
-按钮点了没反应。很难被发现，所以要在这里钉住。
+前端（app.js）调用 `get_dashboard_stats()`。这个方法要是
+不存在，前端不会报错——仪表盘只是永远显示「暂无数据」。
+很难被发现，所以要在这里钉住。
 
 **这个测试必须能抓住回归**：把方法删掉，它就得红。
 """
@@ -70,12 +66,6 @@ def test_bridge_exposes_dashboard_method():
     """仪表盘的后端方法必须在。"""
     assert hasattr(bridge_mod.GuiBridge, "get_dashboard_stats")
     assert callable(bridge_mod.GuiBridge.get_dashboard_stats)
-
-
-def test_bridge_exposes_install_extension_method():
-    """扩展安装的后端方法必须在。"""
-    assert hasattr(bridge_mod.GuiBridge, "install_browser_extension")
-    assert callable(bridge_mod.GuiBridge.install_browser_extension)
 
 
 # -- 仪表盘 ----------------------------------------------------------
@@ -154,71 +144,3 @@ def test_dashboard_module_is_importable_and_pure():
     assert hasattr(dashboard_mod, "build_dashboard")
     stats = dashboard_mod.build_dashboard([], [])
     assert stats["ok"] is True
-
-
-# -- 扩展安装 --------------------------------------------------------
-
-
-def test_install_browser_extension_delegates_to_store(monkeypatch):
-    """装扩展要真的调到 extension_store.ensure_persisted。"""
-    from sdm.ipc import extension_store
-
-    calls: list[str] = []
-
-    def fake_ensure(browser_id: str) -> dict:
-        calls.append(browser_id)
-        return {
-            "ok": True,
-            "path": "/tmp/extensions/Chrome",
-            "updated": True,
-            "fingerprint": "abc",
-            "message": "扩展目录已更新到最新版本",
-        }
-
-    monkeypatch.setattr(extension_store, "ensure_persisted", fake_ensure)
-
-    instance = _bridge()
-    result = instance.install_browser_extension("chrome")
-
-    assert calls == ["chrome"]
-    assert result["ok"] is True
-    assert result["path"] == "/tmp/extensions/Chrome"
-    assert result["updated"] is True
-
-
-def test_install_browser_extension_reports_failure(monkeypatch):
-    """装不上要把原因带回去——前端要显示出来。"""
-    from sdm.ipc import extension_store
-
-    def fake_ensure(browser_id: str) -> dict:
-        return {
-            "ok": False,
-            "path": "",
-            "updated": False,
-            "fingerprint": "",
-            "message": "应用包里没有这个浏览器的扩展",
-        }
-
-    monkeypatch.setattr(extension_store, "ensure_persisted", fake_ensure)
-
-    instance = _bridge()
-    result = instance.install_browser_extension("safari")
-
-    assert result["ok"] is False
-    assert result["message"]
-
-
-def test_install_browser_extension_never_raises(monkeypatch):
-    """装扩展炸了不能把 GUI 带下去。"""
-    from sdm.ipc import extension_store
-
-    def boom(browser_id: str) -> dict:
-        raise OSError("磁盘满了")
-
-    monkeypatch.setattr(extension_store, "ensure_persisted", boom)
-
-    instance = _bridge()
-    result = instance.install_browser_extension("chrome")
-
-    assert result["ok"] is False
-    assert result["message"]

@@ -1,19 +1,15 @@
-"""浏览器扩展 dispatch 服务（降级通道）。
+"""浏览器派单 HTTP 服务（油猴脚本通道）。
 
-对应 Swift 版 Engine/DispatchServer.swift。
-
-契约 §4.1：**主通道是 Native Messaging**（`sdm/ipc/native_host.py`），
-这里的回环 HTTP 只在原生宿主没装（Firefox 没装宿主、Safari 没有
-Chrome 式宿主）时兜底。
+油猴脚本通过 `POST http://127.0.0.1:7955/add` 把下载交给应用，
+并可通过 `GET /userscript.user.js` 拉取脚本做自动更新。
 
 **这个端口必须带 Pair Token。** 它绑在回环地址上，但回环不等于
 安全：这个服务带着 `Access-Control-Allow-Origin: *`，**任何网页**
 都能发 `fetch("http://127.0.0.1:7955/add?url=...")` 让用户的浏览器
-往下载器里塞任务（合约 §3.1 的原始需求就是拦下载，不是被人下指令）。
-token 就是挡这个的。
+往下载器里塞任务。token 就是挡这个的。
 
 **`blob:` / `data:` 必须放行。** 这两种协议的 URL 浏览器自己能下，
-而且没有可重放的 HTTP 请求——下载器拿它们没法干活。扩展拿到服务端的
+而且没有可重放的 HTTP 请求——下载器拿它们没法干活。脚本拿到服务端的
 `unsupported_scheme` 之后要**放行给浏览器，不能取消浏览器的下载**，
 否则用户的文件直接没了。
 """
@@ -79,7 +75,7 @@ class AddRequest:
 
 
 class DispatchServer:
-    """给浏览器扩展用的回环 HTTP 服务。"""
+    """给油猴脚本用的回环 HTTP 服务。"""
 
     def __init__(
         self,
@@ -110,14 +106,14 @@ class DispatchServer:
             server.bind(("127.0.0.1", self.port))
         except OSError as err:
             server.close()
-            raise OSError(f"扩展 dispatch 端口 {self.port} 绑定失败: {err}") from err
+            raise OSError(f"派单服务端口 {self.port} 绑定失败: {err}") from err
         server.listen(16)
         server.settimeout(0.5)
         self._server = server
         self._stop.clear()
         self._thread = threading.Thread(target=self._serve, name="sdm-dispatch", daemon=True)
         self._thread.start()
-        log.info(CAT_NET, f"扩展 dispatch 服务已启动: 127.0.0.1:{self.port}")
+        log.info(CAT_NET, f"派单服务已启动: 127.0.0.1:{self.port}")
 
     def stop(self) -> None:
         self._stop.set()
@@ -164,7 +160,7 @@ class DispatchServer:
         """读请求头和请求体。
 
         **请求体要按 Content-Length 读。** 原来的实现读到
-        `\\r\\n\\r\\n` 就停，POST 的 body 全丢——扩展把 cookie 和
+        `\\r\\n\\r\\n` 就停，POST 的 body 全丢——油猴脚本把 cookie 和
         POST 体放在 body 里就全没了。
 
         返回 `(head, body)`；对端没发完整请求头就返回 None。
@@ -205,8 +201,8 @@ class DispatchServer:
         query = parse_qs(parsed.query)
         headers = _parse_headers(head)
 
-        # 浏览器发的跨域预检。扩展要带自定义头（token）就必须先过
-        # 这一关——原来的实现直接 404，预检失败，扩展根本发不出去。
+        # 浏览器发的跨域预检。油猴脚本要带自定义头（token）就必须先过
+        # 这一关——原来的实现直接 404，预检失败，脚本根本发不出去。
         if method == "OPTIONS":
             return self._http(204, "", extra_headers=(
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
@@ -220,7 +216,34 @@ class DispatchServer:
         if path in ("/add", "/add/"):
             return self._add(query, headers, body)
 
+        if path in ("/userscript.user.js", "/userscript.user.js/"):
+            return self._userscript(query)
+
         return self._http(404, '{"ok":false,"error":"not found"}')
+
+    def _userscript(self, query: dict) -> bytes:
+        """给油猴管理器提供脚本（自动更新用）。
+
+        - 不带 token 或带占位符：返回原脚本（不含任何凭据）。
+        - 带正确 token：返回把占位符替换成当前 token 的脚本，装完
+          就配好对，令牌重置后仍能同步。
+        - 带错误 token：401。旧令牌已作废，不能继续拿到注入版。
+        """
+        from .userscript import inject_pair_token, read_userscript_source
+
+        source = read_userscript_source()
+        if source is None:
+            return self._http(404, '{"ok":false,"error":"userscript_missing"}')
+        token = (query.get("token") or [""])[0]
+        if token:
+            from .userscript import USERSCRIPT_TOKEN_PLACEHOLDER
+
+            if token != USERSCRIPT_TOKEN_PLACEHOLDER:
+                expected = self.token_provider() or ""
+                if not expected or not hmac.compare_digest(expected, token):
+                    return self._http(401, '{"ok":false,"error":"unauthorized"}')
+                source = inject_pair_token(source, expected)
+        return self._http(200, source, content_type="text/javascript; charset=utf-8")
 
     def _add(self, query: dict, headers: dict[str, str], body: str) -> bytes:
         """处理派单。"""
@@ -229,7 +252,7 @@ class DispatchServer:
         token = _extract_token(query, headers)
         expected = self.token_provider() or ""
         if not expected:
-            # 应用还没配过对——扩展也就没有 token。这一步要挡住的
+            # 应用还没配过对——脚本也就没有 token。这一步要挡住的
             # 是「谁都能往下载器塞任务」，不能因为「还没配对」就
             # 敞开大门。
             return self._http(401, '{"ok":false,"error":"not_paired"}')
@@ -244,7 +267,7 @@ class DispatchServer:
 
         scheme = urlparse(url).scheme.lower()
         if scheme not in ALLOWED_SCHEMES:
-            # 扩展靠这个错误码决定「放行给浏览器」。写别的词扩展
+            # 脚本靠这个错误码决定「放行给浏览器」。写别的词脚本
             # 就看不懂，只能当成失败——然后它可能把用户的下载取消了。
             return self._http(400, '{"ok":false,"error":"unsupported_scheme"}')
 
@@ -265,7 +288,7 @@ class DispatchServer:
         try:
             result = self._dispatch(request)
         except Exception as err:
-            log.error(CAT_NET, f"扩展派单失败: {err}")
+            log.error(CAT_NET, f"派单失败: {err}")
             return self._http(500, '{"ok":false,"error":"dispatch failed"}')
 
         payload = {"ok": True, "result": {"accepted": True, "url": url}}
@@ -287,7 +310,13 @@ class DispatchServer:
         return None
 
     @staticmethod
-    def _http(code: int, body: str, extra_headers: str = "") -> bytes:
+    def _http(
+        code: int,
+        body: str,
+        extra_headers: str = "",
+        *,
+        content_type: str = "application/json; charset=utf-8",
+    ) -> bytes:
         reason = {
             200: "OK",
             204: "No Content",
@@ -299,7 +328,7 @@ class DispatchServer:
         payload = body.encode("utf-8")
         head = (
             f"HTTP/1.1 {code} {reason}\r\n"
-            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(payload)}\r\n"
             "Connection: close\r\n"
             "Access-Control-Allow-Origin: *\r\n"
@@ -313,13 +342,8 @@ class DispatchServer:
 
 
 def _default_token_provider() -> str:
-    """默认的 token 来源：设置里的配对 token。
-
-    这里**故意延迟 import** `native_host`：那个模块顶层会拉起日志
-    单例，回环服务只想知道 token，不该顺带把整套原生宿主拖进来；
-    将来 `native_host` 反过来要用回环服务也不会成环。
-    """
-    from .native_host import load_pair_token
+    """默认的 token 来源：设置里的配对 token。"""
+    from .pair_token import load_pair_token
 
     return load_pair_token()
 
@@ -351,7 +375,7 @@ def _content_length(head: str) -> int:
 def _collect_fields(query: dict, headers: dict[str, str], body: str) -> dict[str, str]:
     """把 query、请求头、JSON 请求体里的字段合成一份。
 
-    **请求体优先**——扩展用 POST 发完整消息时，query 里往往只有
+    **请求体优先**——脚本用 POST 发完整消息时，query 里往往只有
     token。
     """
     fields: dict[str, str] = {}
@@ -369,7 +393,7 @@ def _collect_fields(query: dict, headers: dict[str, str], body: str) -> dict[str
                     fields[key] = value
                 elif isinstance(value, int | float) and not isinstance(value, bool):
                     fields[key] = str(value)
-    # 头里的 UA / Referer 作为兜底——扩展没单独发 user_agent 时用得上。
+    # 头里的 UA / Referer 作为兜底——脚本没单独发 user_agent 时用得上。
     user_agent = headers.get("user-agent")
     if user_agent and not fields.get("user_agent"):
         fields["user_agent"] = user_agent

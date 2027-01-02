@@ -51,7 +51,7 @@ def daemon_mode_enabled() -> bool:
 
 
 def _dispatch_adder(service: ServiceBridge):
-    """把浏览器派单（扩展/油猴脚本）接到 service.create_task。"""
+    """把浏览器派单（油猴脚本）接到 service.create_task。"""
 
     def handle(request: AddRequest):
         headers = dict(request.headers or {})
@@ -92,7 +92,7 @@ class BackendRuntime:
             )
             self.dispatch.start()
         except OSError as err:
-            log.warning(CAT_IPC, f"扩展 dispatch 服务启动失败（端口被占？）: {err}")
+            log.warning(CAT_IPC, f"派单服务启动失败（端口被占？）: {err}")
             self.dispatch = None
 
         self.clipboard = ClipboardMonitor(on_candidate=self.service.set_clipboard_candidate)
@@ -101,9 +101,9 @@ class BackendRuntime:
     @staticmethod
     def _pair_token() -> str:
         try:
-            from ..ipc import native_host
+            from ..ipc import pair_token
 
-            return native_host.load_pair_token()
+            return pair_token.load_pair_token()
         except Exception:
             return ""
 

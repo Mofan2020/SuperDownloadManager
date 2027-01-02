@@ -206,7 +206,7 @@ def run_self_test(report_path: str | None = None) -> int:
     for label, module_path in (
         ("AppleScript 处理器", "sdm.gui.applescript.applescript_handler"),
         ("Windows 托盘", "sdm.gui.tray"),
-        ("原生消息宿主", "sdm.ipc.native_host"),
+        ("油猴脚本", "sdm.ipc.userscript"),
         ("系统集成", "sdm.system_integration"),
     ):
         try:

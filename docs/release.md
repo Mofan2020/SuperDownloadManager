@@ -14,11 +14,12 @@
    |---|---|
    | `pymain/sdm/version.py` | `__version__` + `BUILD_NUMBER` |
    | `pymain/pyproject.toml` | `version` |
-   | `Extensions/*/manifest.json` | 四个扩展各一份 `version` |
+   | `macos/project.yml` | `MARKETING_VERSION` + `CURRENT_PROJECT_VERSION` |
+   | `Extensions/userscript/sdm-capture.user.js` | 头部 `@version` |
    | macOS `Info.plist` | 由打包脚本从 `version.py` 取 |
 
-   `tests/test_app_icon.py` 里的**版本一致性测试**盯着前两项和四个
-   扩展 manifest——跑一遍就知道有没有漏。
+   `tests/test_app_icon.py` 里的**版本一致性测试**盯着前几项和油猴
+   脚本的 `@version`——跑一遍就知道有没有漏。
 
 3. **跑全量测试**：`python3 -m pytest tests` + `python3 -m ruff check sdm tests scripts`。
 

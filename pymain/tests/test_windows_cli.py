@@ -57,7 +57,6 @@ def _write_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # zip 都当成「已经解过」——这里只关心 shim 和计划任务。
     monkeypatch.setattr(bootstrap, "_extract_zip_once",
                     lambda archive, dest, stop=None: True)
-    monkeypatch.setattr(bootstrap, "install_native_host_windows", lambda exe: {"ok": True, "path": ""})
     monkeypatch.setattr(bootstrap, "subprocess", _FakeSubprocess())
     # winreg 在 macOS 上没有——PATH 那段直接跳过。
     monkeypatch.setitem(sys.modules, "winreg", None)
@@ -89,7 +88,6 @@ def test_shim_survives_a_non_ascii_install_path(
     monkeypatch.setattr(bootstrap, "_windows_appdata", lambda: base)
     monkeypatch.setattr(bootstrap, "_extract_zip_once",
                     lambda archive, dest, stop=None: True)
-    monkeypatch.setattr(bootstrap, "install_native_host_windows", lambda exe: {"ok": True, "path": ""})
     monkeypatch.setattr(bootstrap, "subprocess", _FakeSubprocess())
     monkeypatch.setitem(sys.modules, "winreg", None)
     monkeypatch.setattr(bootstrap.sys, "frozen", True, raising=False)
@@ -154,7 +152,6 @@ def _run_ensure_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake) -
     monkeypatch.setattr(bootstrap, "_windows_appdata", lambda: base)
     monkeypatch.setattr(bootstrap, "_extract_zip_once",
                     lambda archive, dest, stop=None: True)
-    monkeypatch.setattr(bootstrap, "install_native_host_windows", lambda exe: {"ok": True, "path": ""})
     monkeypatch.setattr(bootstrap, "subprocess", fake)
     monkeypatch.setitem(sys.modules, "winreg", None)
     monkeypatch.setattr(bootstrap.sys, "frozen", True, raising=False)
@@ -349,7 +346,7 @@ def test_gui_socket_path_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_gui_and_daemon_ports_are_different() -> None:
     """两个端点不能撞端口。"""
     assert GUI_CLI_PORT_WINDOWS != SOCKET_PORT_WINDOWS
-    # 也不能撞浏览器扩展的 dispatch 端口
+    # 也不能撞油猴脚本的 dispatch 端口
     from sdm.ipc.dispatch_server import DISPATCH_PORT
 
     assert GUI_CLI_PORT_WINDOWS != DISPATCH_PORT

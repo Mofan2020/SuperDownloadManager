@@ -2,8 +2,8 @@
 
 APP_NAME = "SuperDownloadManager"
 APP_DISPLAY_NAME = "Super Download Manager"
-__version__ = "2.5.4"
-BUILD_NUMBER = 21
+__version__ = "2.6.0"
+BUILD_NUMBER = 22
 
 BUNDLE_ID = "com.skyc8266.superdownloadmanager"
 AUTHOR = "Skyc8266"
@@ -15,7 +15,7 @@ SOCKET_PATH_UNIX = "~/Library/Application Support/SuperDownloadManager/sdmd.sock
 SOCKET_PORT_WINDOWS = 7956
 # GUI 托管的 CLI 端点。
 #
-# **跟 7955 的 dispatch 端口不是一回事。** 7955 是给浏览器扩展用的
+# **跟 7955 的 dispatch 端口不是一回事。** 7955 是给油猴脚本用的
 # 回环 HTTP 服务（有 CORS 头、要配对 token），协议完全不一样。
 # 这里说的是 CLI 跟 GUI 说话的那条 IPC 通道——跟 daemon 用的是
 # 同一套协议，只是端点不同。

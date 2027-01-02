@@ -18,12 +18,10 @@ IDM 的开源替代品。多线程下载器，支持 macOS 与 Windows。
 - 智能限速 + 时间段规则
 - 代理（HTTP / SOCKS）、校验和（md5 / sha1 / sha256）、完成后行为（打开 / 跑脚本 / 休眠）
 - 自动文件分类
-- 浏览器接管走 **Native Messaging**，Cookie、UA、Referer 一起带过来
-  （Chrome / Edge / Firefox 完整接管；Safari 嗅探+派单）
+- 油猴脚本接管下载，Cookie、UA、Referer 一起带过来，脚本在应用运行时自动更新
 - 任务队列：同时活跃任务数有上限，可置顶置底
 - 命令行 `sdm`，默认输出可读表格，`--json` 或管道里输出 JSON
 - 后端服务（`sdmd`）通过本机 HTTP API 提供全部能力，macOS 原生 SwiftUI 客户端与 Windows pywebview 客户端都只是界面
-- 油猴脚本（Tampermonkey / Violentmonkey）捕获下载，不用安装未签名扩展
 - 后台常驻，开机自启
 - 链接过期可续传（保留已下载分段）
 - 液态玻璃界面，窗口自由缩放不裁切，浅色 / 深色主题
@@ -88,18 +86,13 @@ sdm ping
 
 终端里默认输出可读表格；加 `--json`（或把输出接进管道）得到给脚本用的 JSON。任务 ID 可以只写唯一前缀。
 
-## 浏览器扩展
+## 油猴脚本
 
-详见 [`docs/extension-install.md`](docs/extension-install.md)。
+在应用里打开 **设置 → 油猴脚本**，复制或保存脚本后装进 Tampermonkey / Violentmonkey。
+导出的脚本已填入当前配对令牌，提供文件链接与媒体的悬停按钮、下载链接点击接管（按住 Alt 放行）和附件响应嗅探。
 
-扩展走 **Native Messaging** 把下载派给应用：app 自带一个小的 `sdmd-native-host`
-可执行文件，首次启动会把宿主清单装进浏览器配置目录，用户不用做任何配置。
-回退通道是本机回环 HTTP，强制校验配对令牌。
-
-- **Chrome / Edge**：从 `Extensions/Chrome/` 或 `Extensions/Edge/` 加载未打包扩展；接管下载，页面的 Cookie 一起带过来
-- **Firefox**：临时加载 `Extensions/Firefox/manifest.json`；接管下载
-- **Safari**：手动允许未签名扩展；只做嗅探+派单（Apple 限制 Safari 不能拦截下载）
-- **油猴脚本**：在 Tampermonkey / Violentmonkey 里安装 `Extensions/userscript/sdm-capture.user.js`。设置页「浏览器接管」里复制或保存的脚本已带配对 token；支持链接悬停按钮、点击接管和附件响应嗅探
+脚本头部的 `@updateURL` 与 `@downloadURL` 指向应用本机的派单服务（`127.0.0.1:7955`），
+SDM 运行时油猴管理器会定期检查并更新脚本。脚本源文件在 `Extensions/userscript/sdm-capture.user.js`。
 
 ## AppleScript（macOS）
 

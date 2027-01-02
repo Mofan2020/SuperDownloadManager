@@ -21,13 +21,12 @@ IDM does it on Windows. macOS had no good equivalent. This one runs on both.
 - **Per-task and global speed limits,** plus time-of-day rules that throttle at night and unthrottle during the day.
 - **Proxies, checksums and post-completion actions.** Per-task or global HTTP/SOCKS proxies, optional md5/sha1/sha256 verification, and open-file / open-folder / run-script / sleep on completion.
 - **Automatic file categorization.** Downloads land in `~/Downloads/Video/`, `~/Downloads/Archives/` and so on. Files without extensions are identified by magic bytes.
-- **Browser takeover over Native Messaging.** Chrome, Edge, Firefox and Safari extensions hand downloads to the app and carry the page's Cookie, User-Agent and Referer with them.
+- **Userscript download hand-off.** A Tampermonkey / Violentmonkey script hands file links, media and attachment responses to the app through a loopback HTTP endpoint guarded by a pairing token. It carries the page's Cookie, User-Agent and Referer, and updates itself from the app.
 - **A task queue.** Only a bounded number of downloads run at once; the rest wait their turn and can be moved to the front or the back.
 - **`sdm` CLI.** Human-readable tables by default, `--json` (or a pipe) for machine-readable output.
 - **Backend service.** Downloads, settings, history, schedules and clipboard monitoring run in one Python service (`sdmd`) exposed over a loopback HTTP API. Every client is just a UI.
 - **Native macOS client.** SwiftUI app for macOS 15 and later with menu bar status, clipboard confirmation window and URL scheme support.
 - **Windows client.** Pywebview with a flat, solid-colour interface, system tray and a registered `superdownloadmanager://` URL scheme.
-- **Userscript support.** A Tampermonkey / Violentmonkey script captures links, media and attachment responses without installing the unsigned browser extension.
 
 ## Requirements
 
@@ -112,19 +111,18 @@ Output is a readable table on a terminal. Add `--json` (or redirect/pipeline
 the output) for JSON meant for scripts and AI agents. Task IDs may be given as
 a unique prefix.
 
-## Browser extensions
+## Userscript
 
-See [`docs/extension-install.md`](docs/extension-install.md).
+Open **Settings → Userscript** in the app, then copy or save the script and add it
+to Tampermonkey or Violentmonkey. The exported script is pre-filled with the
+current pairing token. It adds a hover button next to file links and media,
+captures download-link clicks (Alt clicks pass through), and sniffs attachment
+responses.
 
-The extensions talk to the app over **Native Messaging**. The app ships a small
-`sdmd-native-host` binary and installs the host manifest into your browser
-profile on first launch — no setup needed. The fallback channel is a loopback
-HTTP server that requires a pairing token.
-
-- **Chrome / Edge** — load the unpacked extension from `Extensions/Chrome/` or `Extensions/Edge/`. Downloads are intercepted and the page's cookies travel with them.
-- **Firefox** — load `Extensions/Firefox/manifest.json` as a temporary add-on for full download interception.
-- **Safari** — allow the unsigned extension manually. Apple does not permit download interception in Safari, so the extension sniffs links and hands them off instead.
-- **Userscript** — install `Extensions/userscript/sdm-capture.user.js` in Tampermonkey or Violentmonkey. The script in Settings → Browser capture is pre-filled with the pairing token; it adds a hover button next to links, captures download links on click and sniffs attachment responses.
+The script's `@updateURL` and `@downloadURL` point at the app's local dispatch
+service (`127.0.0.1:7955`), so the userscript manager picks up new versions the
+next time it checks while SDM is running. The source lives at
+`Extensions/userscript/sdm-capture.user.js`.
 
 ## AppleScript (macOS)
 
@@ -189,7 +187,7 @@ python -m sdm.gui.main --self-test
 |---|---|
 | `pymain/` | The application: `sdm/engine` (httpx download engine), `sdm/gui` (pywebview shell), `sdm/ipc`, `sdm/cli` |
 | `pymain/tests/` | pytest suite |
-| `Extensions/` | Chrome / Edge / Firefox / Safari browser extensions |
+| `Extensions/` | Userscript (`sdm-capture.user.js`) |
 | `docs/` | API contract, UI spec, release process, decision log |
 
 ## Repository conventions

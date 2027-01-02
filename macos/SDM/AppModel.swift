@@ -92,7 +92,6 @@ final class AppModel: ObservableObject {
     @Published var toastMessage: String?
     @Published var toastIsError = false
     @Published var updateState: [String: Any] = [:]
-    @Published var browserCapture: [String: Any] = [:]
     @Published var userscript: [String: Any] = [:]
     @Published var appVersion = ""
     @Published var taskDetails: [String: TaskDetail] = [:]
@@ -741,8 +740,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refreshBrowserCapture() async {
-        browserCapture = await callDict("get_browser_capture_info")
+    func refreshUserscript() async {
         userscript = await callDict("get_userscript_info")
     }
 

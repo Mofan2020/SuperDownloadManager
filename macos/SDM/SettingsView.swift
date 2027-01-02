@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, defaults, network, categories, siteRules, browserCapture, startup, logs, about
+    case general, defaults, network, categories, siteRules, userscript, startup, logs, about
 
     var id: String { rawValue }
 
@@ -13,7 +13,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: return "网络"
         case .categories: return "分类"
         case .siteRules: return "站点规则"
-        case .browserCapture: return "浏览器接管"
+        case .userscript: return "油猴脚本"
         case .startup: return "启动"
         case .logs: return "日志"
         case .about: return "关于"
@@ -27,7 +27,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: return "全局代理、限速与 SSL"
         case .categories: return "按文件类型自动分类的目录规则"
         case .siteRules: return "按站点附加 Referer、User-Agent、Cookie 与认证"
-        case .browserCapture: return "浏览器扩展、原生消息宿主与油猴脚本"
+        case .userscript: return "配对令牌与脚本自动更新"
         case .startup: return "开机启动与更新通道"
         case .logs: return "日志级别与保留策略"
         case .about: return "版本与自动更新"
@@ -41,7 +41,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: return "network"
         case .categories: return "folder.badge.gearshape"
         case .siteRules: return "globe"
-        case .browserCapture: return "puzzlepiece.extension"
+        case .userscript: return "scroll.fill"
         case .startup: return "power"
         case .logs: return "doc.text.magnifyingglass"
         case .about: return "info.circle"
@@ -143,8 +143,8 @@ struct SettingsView: View {
             CategoriesSettingsView()
         case .siteRules:
             SiteRuleSettingsView()
-        case .browserCapture:
-            BrowserCaptureSettingsView()
+        case .userscript:
+            UserscriptSettingsView()
         case .about:
             AboutSettingsView()
         default:
@@ -692,25 +692,15 @@ struct CategoryEditorView: View {
     }
 }
 
-struct BrowserCaptureSettingsView: View {
+struct UserscriptSettingsView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let error = model.browserCapture["error"] as? String, !error.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                    Text(error).font(.callout).foregroundStyle(.red)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
             tokenCard
-            browsersCard
             userscriptCard
         }
-        .task { await model.refreshBrowserCapture() }
+        .task { await model.refreshUserscript() }
     }
 
     private var tokenCard: some View {
@@ -720,91 +710,32 @@ struct BrowserCaptureSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("配对令牌")
                         .font(.headline)
-                    Text("原生消息宿主与油猴脚本用它把下载交给 SDM")
+                    Text("油猴脚本用这个令牌把下载交给 SDM")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
             HStack(spacing: 8) {
-                TextField("配对 token", text: .constant(stringVal(model.browserCapture["token"])))
+                TextField("配对令牌", text: .constant(stringVal(model.userscript["token"])))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                 Button("复制") {
-                    copyToPasteboard(stringVal(model.browserCapture["token"]))
+                    copyToPasteboard(stringVal(model.userscript["token"]))
                 }
                 Button("重置") {
                     Task {
                         let res = await model.callDict("reset_pair_token")
-                        if boolVal(res["ok"]) { await model.refreshBrowserCapture() }
+                        if boolVal(res["ok"]) { await model.refreshUserscript() }
                     }
                 }
             }
-            Text("Chrome / Firefox 装好原生消息宿主后自动配对；Safari 与油猴脚本使用上面的令牌。")
+            Text("重置后旧令牌立刻作废，需要重新复制或保存脚本。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .sdmCard(padding: 16)
-    }
-
-    private var browsersCard: some View {
-        let browsers = model.browserCapture["browsers"] as? [[String: Any]] ?? []
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                IconBadge(systemName: "puzzlepiece.extension.fill", tint: .blue, size: 30)
-                Text("浏览器扩展")
-                    .font(.headline)
-                Spacer()
-                if browsers.isEmpty { ProgressView().controlSize(.small) }
-            }
-            .padding(.bottom, 6)
-            if browsers.isEmpty {
-                Text("没有读取到可用的浏览器配置。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 10)
-            } else {
-                ForEach(Array(browsers.enumerated()), id: \.offset) { idx, browser in
-                    browserRow(browser)
-                    if idx < browsers.count - 1 {
-                        Divider()
-                    }
-                }
-            }
-        }
-        .sdmCard(padding: 16)
-    }
-
-    @ViewBuilder
-    private func browserRow(_ browser: [String: Any]) -> some View {
-        let id = stringVal(browser["id"])
-        let installed = boolVal(browser["installed"])
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(stringVal(browser["label"]))
-                    .font(.system(size: 13, weight: .medium))
-                Text(installed ? "已安装原生消息宿主" : "未安装原生消息宿主")
-                    .font(.caption)
-                    .foregroundStyle(installed ? Color.green : Color.secondary)
-            }
-            Spacer()
-            Button("加载/更新扩展") {
-                Task {
-                    let res = await model.callDict("install_browser_extension", [id])
-                    if boolVal(res["ok"]) {
-                        _ = await model.callDict("open_browser_extension_folder", [id])
-                        await model.refreshBrowserCapture()
-                    }
-                }
-            }
-            if !stringVal(browser["extensions_url"]).isEmpty {
-                Button("扩展管理页") {
-                    Task { _ = await model.callDict("open_browser_extensions_page", [id]) }
-                }
-            }
-        }
-        .padding(.vertical, 9)
     }
 
     private var userscriptCard: some View {
@@ -814,13 +745,13 @@ struct BrowserCaptureSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("油猴脚本")
                         .font(.headline)
-                    Text("Tampermonkey / Violentmonkey，无需安装未签名扩展")
+                    Text("Tampermonkey / Violentmonkey")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
-            Text("把脚本装进油猴管理器即可接管下载。脚本开头的 SDM_PAIR_TOKEN 已填入当前配对令牌；手工粘贴的脚本可以在脚本顶部修改这一行，或用油猴菜单「设置 SDM 配对令牌」。")
+            Text("把脚本装进油猴管理器即可接管下载：文件链接点击接管、链接悬停按钮与附件响应嗅探。脚本开头的 SDM_PAIR_TOKEN 已填入当前配对令牌，装好后会通过本机 SDM 服务自动检查更新。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
